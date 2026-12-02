@@ -11,9 +11,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # ===========================================================================
+  # =========================================================================
   # CP1 Hard Merge Gate 1: uv lock, ruff lint/format, mypy strict, pytest
-  # ===========================================================================
+  # =========================================================================
   quality-and-tests:
     name: Lint, Typecheck & Unit Tests
     runs-on: ubuntu-latest
@@ -45,9 +45,9 @@ jobs:
       - name: Pytest smoke & unit suite
         run: uv run pytest -ra
 
-  # ===========================================================================
-  # CP1 Hard Merge Gate 2: Gitleaks secret scanning
-  # ===========================================================================
+  # =========================================================================
+  # CP1 Hard Merge Gate 2: Gitleaks OSS CLI secret scan (free for GitHub Orgs)
+  # =========================================================================
   secret-scan:
     name: Gitleaks Secret Scan
     runs-on: ubuntu-latest
@@ -60,48 +60,9 @@ jobs:
       - name: Install Gitleaks CLI (OSS)
         run: |
           GITLEAKS_VERSION="8.21.2"
-          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \\
-            | tar -xz -C /usr/local/bin gitleaks
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+            | sudo tar -xz -C /usr/local/bin gitleaks
+          gitleaks version
 
       - name: Run Gitleaks scan
-        run: gitleaks detect --source . --verbose --redact"""            
-
-  # ===========================================================================
-  # CP2 Plug-In Gate (Enable by Sat, 2 Jan 2027): Dual-Dialect PostgreSQL 16
-  # ===========================================================================
-  # dual-dialect-db:
-  #   name: Alembic & Dual-Dialect DB Tests (SQLite + Postgres 16)
-  #   runs-on: ubuntu-latest
-  #   services:
-  #     postgres:
-  #       image: postgres:16-alpine
-  #       env:
-  #         POSTGRES_USER: retail_app
-  #         POSTGRES_PASSWORD: retail_ci_pw
-  #         POSTGRES_DB: retail_ci
-  #       ports: ["5432:5432"]
-  #       options: >-
-  #         --health-cmd="pg_isready -U retail_app -d retail_ci"
-  #         --health-interval=5s --health-timeout=5s --retries=10
-  #   steps:
-  #     - uses: actions/checkout@v4
-  #     - uses: astral-sh/setup-uv@v4
-  #     - run: uv sync --frozen --group dev --extra db
-  #     - run: uv run alembic upgrade head
-  #       env:
-  #         DATABASE_URL: postgresql+psycopg://retail_app:retail_ci_pw@localhost:5432/retail_ci
-  #     - run: uv run pytest tests/test_inventory_db.py tests/test_ledger_replay.py -ra
-  #       env:
-  #         DATABASE_URL: postgresql+psycopg://retail_app:retail_ci_pw@localhost:5432/retail_ci
-
-  # ===========================================================================
-  # CP4 Plug-In Gate (Enable by Sat, 6 Feb 2027): Agentic Trajectory & Prompts
-  # ===========================================================================
-  # agent-and-prompt-evals:
-  #   name: Zero-Token agentevals & Promptfoo Regression
-  #   runs-on: ubuntu-latest
-  #   steps:
-  #     - uses: actions/checkout@v4
-  #     - uses: astral-sh/setup-uv@v4
-  #     - run: uv sync --frozen --group dev
-  #     - run: uv run pytest tests/test_agent_trajectories.py -ra
+        run: gitleaks detect --source . --verbose --redact
