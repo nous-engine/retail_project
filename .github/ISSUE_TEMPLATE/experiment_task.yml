@@ -1,0 +1,37 @@
+name: "Experiment Task (D1–G5)"
+description: "Track a dataset audit, model training run, ablation, or evaluation experiment."
+title: "[CPx] Exp <ID> — <short description>"
+labels: ["type:experiment"]
+body:
+  - type: dropdown
+    id: experiment_id
+    attributes:
+      label: "Experiment ID"
+      options:
+        - "D1 (SKU-110K Audit)"
+        - "D2–D4 (YOLO11 / YOLO26s / D-FINE-S)"
+        - "R1 (RPC Audit)"
+        - "R2–R7 (ResNet50 / CLIP / DINOv2 / SigLIP 2 / OSCR)"
+        - "I1–I2 (Integrated & Indian Store Eval)"
+        - "M1 (Inventory Reconciliation)"
+        - "B1 (Workflow A BI Benchmark)"
+        - "G1–G5 (Workflow B Agent & A/B Eval)"
+    validations:
+      required: false
+
+  - type: textarea
+    id: deliverable
+    attributes:
+      label: "Goal & Acceptance Criteria"
+      description: "What must be true for this issue to close?"
+      placeholder: "- [ ] Run script/notebook\n- [ ] Verify metric / QA overlays\n- [ ] Push artifact to private HF Hub & commit manifest"
+    validations:
+      required: true
+
+  - type: input
+    id: artifacts
+    attributes:
+      label: "Expected Artifacts (HF Hub path / evals/manifests/)"
+      placeholder: "e.g., detectors/yolo11n_subset_best.pt + evals/manifests/d1_subset.json"
+    validations:
+      required: false
