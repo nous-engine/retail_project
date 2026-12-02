@@ -1,0 +1,21 @@
+# Stage 1 Dense Shelf Detector Config (SKU-110K — 1-class: product=0)
+dataset:
+  name: sku110k
+  num_classes: 1
+  class_names:
+    0: product
+  splits_manifest: data/manifests/splits.csv
+  max_roundtrip_error_px: 1.0
+
+models:
+  baseline: yolo11n
+  primary: yolo26s
+  commercial_ablation: d-fine-s
+
+inference:
+  imgsz_fast: 640
+  imgsz_high: 1280
+  conf_threshold: 0.25
+  iou_threshold: 0.50
+  max_det: 1000
+  joint_ap_mae_tuning: true # Goldman et al. (CVPR 2019) AP-vs-MAE paradox

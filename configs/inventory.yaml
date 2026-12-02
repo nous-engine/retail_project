@@ -1,0 +1,14 @@
+# Stage 4 Inventory & Reconciliation Config
+database:
+  sqlite_pragmas:
+    journal_mode: WAL
+    busy_timeout_ms: 5000
+    foreign_keys: ON
+  readonly_role: bi_readonly
+  readonly_statement_timeout_ms: 5000
+
+reconciliation:
+  stale_observation_minutes: 60
+  require_atomic_paired_transfers: true
+  allow_camera_ledger_overwrite: false
+  billing_contract_freeze_doc: docs/decisions/week5_billing_contract_freeze.md

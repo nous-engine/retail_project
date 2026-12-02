@@ -1,0 +1,32 @@
+# Stage 5 Dual-Mode BI & Agentic Guardrails Config
+llm:
+  provider: ollama
+  model: qwen3.5:4b
+  think: false
+  temperature: 0.0
+  num_ctx: 4096
+  keep_alive: "60s"
+  max_instructor_retries: 2
+  allow_null_unreadable_fields: true
+
+workflow_a:
+  mode: direct_bi
+  readonly_tools:
+    - get_low_stock
+    - get_shelf_history
+    - get_product
+    - get_sales_summary
+    - get_observation_quality
+
+workflow_b:
+  mode: langgraph_agent
+  require_server_side_manager_auth: true
+  proposal_ttl_minutes: 30
+  tools:
+    - get_inventory
+    - get_recent_observations
+    - check_backroom
+    - propose_replenishment
+    - request_approval
+    - create_task
+    - get_task_status

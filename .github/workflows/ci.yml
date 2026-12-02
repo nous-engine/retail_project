@@ -1,0 +1,103 @@
+name: CI — Quality, Tests & Security
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ===========================================================================
+  # CP1 Hard Merge Gate 1: uv lock, ruff lint/format, mypy strict, pytest
+  # ===========================================================================
+  quality-and-tests:
+    name: Lint, Typecheck & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Set up Python 3.11
+        run: uv python install 3.11
+
+      - name: Sync dependencies (frozen lockfile)
+        run: uv sync --frozen --group dev
+
+      - name: Ruff lint
+        run: uv run ruff check .
+
+      - name: Ruff format check
+        run: uv run ruff format --check .
+
+      - name: Mypy static type check
+        run: uv run mypy src
+
+      - name: Pytest smoke & unit suite
+        run: uv run pytest -ra
+
+  # ===========================================================================
+  # CP1 Hard Merge Gate 2: Gitleaks secret scanning
+  # ===========================================================================
+  secret-scan:
+    name: Gitleaks Secret Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # ===========================================================================
+  # CP2 Plug-In Gate (Enable by Sat, 2 Jan 2027): Dual-Dialect PostgreSQL 16
+  # ===========================================================================
+  # dual-dialect-db:
+  #   name: Alembic & Dual-Dialect DB Tests (SQLite + Postgres 16)
+  #   runs-on: ubuntu-latest
+  #   services:
+  #     postgres:
+  #       image: postgres:16-alpine
+  #       env:
+  #         POSTGRES_USER: retail_app
+  #         POSTGRES_PASSWORD: retail_ci_pw
+  #         POSTGRES_DB: retail_ci
+  #       ports: ["5432:5432"]
+  #       options: >-
+  #         --health-cmd="pg_isready -U retail_app -d retail_ci"
+  #         --health-interval=5s --health-timeout=5s --retries=10
+  #   steps:
+  #     - uses: actions/checkout@v4
+  #     - uses: astral-sh/setup-uv@v4
+  #     - run: uv sync --frozen --group dev --extra db
+  #     - run: uv run alembic upgrade head
+  #       env:
+  #         DATABASE_URL: postgresql+psycopg://retail_app:retail_ci_pw@localhost:5432/retail_ci
+  #     - run: uv run pytest tests/test_inventory_db.py tests/test_ledger_replay.py -ra
+  #       env:
+  #         DATABASE_URL: postgresql+psycopg://retail_app:retail_ci_pw@localhost:5432/retail_ci
+
+  # ===========================================================================
+  # CP4 Plug-In Gate (Enable by Sat, 6 Feb 2027): Agentic Trajectory & Prompts
+  # ===========================================================================
+  # agent-and-prompt-evals:
+  #   name: Zero-Token agentevals & Promptfoo Regression
+  #   runs-on: ubuntu-latest
+  #   steps:
+  #     - uses: actions/checkout@v4
+  #     - uses: astral-sh/setup-uv@v4
+  #     - run: uv sync --frozen --group dev
+  #     - run: uv run pytest tests/test_agent_trajectories.py -ra

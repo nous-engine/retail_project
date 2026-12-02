@@ -1,0 +1,63 @@
+# Python & uv
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
+
+# Environment & secrets (NEVER commit secrets)
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+
+# Raw & processed datasets (stored on WSL2 ext4 / or Kaggle; never commit to Git)
+data/raw/**
+!data/raw/**/.gitkeep
+data/processed/**
+!data/processed/**/.gitkeep
+
+# Keep lightweight audit manifests & reports tracked in Git when curated
+!data/manifests/.gitkeep
+!data/reports/.gitkeep
+
+# Heavy model weights, ONNX models & FAISS indices (version on Private HF Hub)
+checkpoints/**
+!checkpoints/.gitkeep
+*.pt
+*.pth
+*.onnx
+*.safetensors
+*.bin
+*.faiss
+*.npy
+
+# Local databases & MLflow tracking stores
+*.db
+*.sqlite
+*.sqlite3
+*.db-shm
+*.db-wal
+mlruns/
+mlartifacts/
+
+# Rendered QA imagery & bulky experiment outputs
+results/qualitative/**
+!results/qualitative/.gitkeep
+results/plots/**
+!results/plots/.gitkeep
+
+# IDE & OS clutter
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

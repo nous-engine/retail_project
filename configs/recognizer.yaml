@@ -1,0 +1,25 @@
+# Stage 2 Recognition & Open-Set Calibration Config (RPC — 200 classes: 0..199)
+dataset:
+  name: rpc
+  num_classes: 200
+  catalog_manifest: data/manifests/catalog.csv
+  catalog_split_only: train # Hard boundary: NEVER index val/test images
+
+crop_quality_gate:
+  min_box_area_px: 400
+  min_laplacian_var: 25.0
+  min_aspect_ratio: 0.15
+  max_aspect_ratio: 6.5
+  pad_to_square: true
+
+backbones:
+  supervised: resnet50
+  contrastive:
+    - clip_vit_b32
+    - dinov2_vitb14
+    - siglip2_vit_b
+
+open_set:
+  top_k: 5
+  similarity_threshold: 0.65
+  margin_threshold: 0.08
