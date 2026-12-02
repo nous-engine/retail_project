@@ -1,0 +1,27 @@
+name: "Engineering / Infra Task"
+description: "Track backend code, SQLAlchemy schema, FastAPI/Streamlit UI, CI, or MLOps infra."
+title: "[CPx] <short task title>"
+labels: ["type:engineering"]
+body:
+  - type: dropdown
+    id: workstream
+    attributes:
+      label: "Workstream"
+      options:
+        - "detection"
+        - "recognition"
+        - "inventory"
+        - "bi-agent"
+        - "ui-api"
+        - "mlops"
+    validations:
+      required: false
+
+  - type: textarea
+    id: deliverable
+    attributes:
+      label: "Goal & Acceptance Criteria"
+      description: "Keep it concrete (~1 PR)."
+      placeholder: "- [ ] Implement module\n- [ ] Add unit tests (uv run pytest)\n- [ ] Update docs / PROJECT_STATE.md if milestone item"
+    validations:
+      required: true
