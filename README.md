@@ -26,7 +26,7 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 
 # 2. Clone onto Linux ext4 (NEVER /mnt/c)
 mkdir -p ~/projects && cd ~/projects
-git clone git@github.com:<ORG_OR_OWNER>/retail_project.git
+git clone git@github.com:nous-engine/retail_project.git
 cd retail_project
 
 # 3. Create isolated venv from locked dependencies
