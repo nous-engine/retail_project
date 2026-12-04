@@ -1,0 +1,59 @@
+{
+  "run_id": "cp1_yolo11n_subset",
+  "timestamp_utc": "2026-12-04T21:02:42.571695+00:00",
+  "dataset": "SKU-110K (1-class product=0, deterministic SHA-256 subset)",
+  "raw_mirror_images": 11743,
+  "train_images": 500,
+  "val_images": 100,
+  "model": "yolo11n",
+  "imgsz": 640,
+  "epochs": 15,
+  "max_det": 1000,
+  "hf_hub_artifact": "nous-engine/retail-cv-bi-artifacts@1b1449d76141035377280448292818c0be15fc26:weights/detection/cp1_yolo11n_subset/best.pt",
+  "best_operating_point_by_mae": {
+    "conf": 0.25,
+    "iou": 0.7,
+    "map50": 0.7317,
+    "map50_95": 0.4243,
+    "precision": 0.8194,
+    "recall": 0.7316,
+    "count_mae": 23.3,
+    "count_rmse": 33.321,
+    "signed_count_bias": 10.96
+  },
+  "threshold_sweep": [
+    {
+      "conf": 0.15,
+      "iou": 0.7,
+      "map50": 0.7663,
+      "map50_95": 0.4386,
+      "precision": 0.8194,
+      "recall": 0.7316,
+      "count_mae": 60.2,
+      "count_rmse": 77.005,
+      "signed_count_bias": 58.06
+    },
+    {
+      "conf": 0.25,
+      "iou": 0.7,
+      "map50": 0.7317,
+      "map50_95": 0.4243,
+      "precision": 0.8194,
+      "recall": 0.7316,
+      "count_mae": 23.3,
+      "count_rmse": 33.321,
+      "signed_count_bias": 10.96
+    },
+    {
+      "conf": 0.35,
+      "iou": 0.7,
+      "map50": 0.6842,
+      "map50_95": 0.4036,
+      "precision": 0.8342,
+      "recall": 0.7181,
+      "count_mae": 26.68,
+      "count_rmse": 49.323,
+      "signed_count_bias": -18.7
+    }
+  ]
+}
