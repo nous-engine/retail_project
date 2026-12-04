@@ -14,7 +14,7 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_HF_REPO_ID = "team29-iiith/retail-cv-bi-artifacts"
+DEFAULT_HF_REPO_ID = "nous-engine/retail-cv-bi-artifacts"
 
 
 def push_artifact(
@@ -36,7 +36,7 @@ def push_artifact(
     info = api.upload_file(
         path_or_fileobj=str(local_path),
         path_in_repo=path_in_repo,
-        repo_id=resolved_repo,
+        repo_id=(resolved_repo or DEFAULT_HF_REPO_ID),
         repo_type="model",
         commit_message=commit_message,
     )
@@ -63,7 +63,7 @@ def pull_artifact(
     resolved_token = token or os.getenv("HF_TOKEN")
     local_dir.mkdir(parents=True, exist_ok=True)
     downloaded = hf_hub_download(
-        repo_id=resolved_repo,
+        repo_id=(resolved_repo or DEFAULT_HF_REPO_ID),
         filename=path_in_repo,
         revision=revision,
         repo_type="model",
