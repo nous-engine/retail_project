@@ -1,0 +1,4 @@
+dataset,split,canonical_class_id,canonical_class_name,image_count,valid_box_count,invalid_box_count,corrupt_image_count,max_roundtrip_error_px,split_sha256,created_at_utc
+sku110k,train,0,product,8219,1193564,14918,0,0.003936,6871329b36f3d45ad19905219f12bcf0233229101a3a97245cafe8dfc82b7e87,2026-12-04T20:57:47.310221+00:00
+sku110k,val,0,product,588,89937,1031,0,0.003840,6a04c2ff9979059126598c171666b52c7567bbdab1dfe973f4946ad9cf71efa5,2026-12-04T20:57:47.310221+00:00
+sku110k,test,0,product,2936,426335,5211,0,0.003936,047f2764d592ac100ba1da37bcc0f36733437eb840231715c468dcc3712f8fa8,2026-12-04T20:57:47.310221+00:00

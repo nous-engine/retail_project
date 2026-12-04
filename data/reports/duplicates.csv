@@ -1,0 +1,14 @@
+split_a,image_a,split_b,image_b,cross_split,hamming_distance,dhash_a,dhash_b
+train,train_1016.jpg,train,train_4208.jpg,False,3,aca3a2a3aaaaaa0a,ada3a2a3aaaaaa00
+train,train_1528.jpg,train,train_4277.jpg,False,3,8f38139173d2725a,8f78939133d2725a
+train,train_1888.jpg,train,train_4611.jpg,False,1,cfc75272f5e80caf,cfc75272f5e80cef
+train,train_258.jpg,train,train_468.jpg,False,4,f8383a6a3e343410,b0303aea3e343410
+train,train_2615.jpg,train,train_7930.jpg,False,2,78383b7e3e343418,70383a7e3e343418
+train,train_2677.jpg,train,train_3296.jpg,False,3,b96c96f93c2629ac,f93c96f93c2629ac
+train,train_2756.jpg,train,train_911.jpg,False,4,a4cce4662407c602,a4ec646624034602
+train,train_31.jpg,train,train_8057.jpg,False,4,f1a4064e1a0c1e98,f1a506ce1a0c1c90
+train,train_3105.jpg,train,train_381.jpg,False,4,aca9ba123aaccc9c,ada9b21238acccdc
+train,train_3237.jpg,train,train_3303.jpg,False,3,9e5a50099b8a5cc2,9c5a50099b8a58d2
+train,train_405.jpg,test,test_1331.jpg,True,3,282c28ac4c46663f,282c28aa4c466637
+train,train_4671.jpg,val,val_197.jpg,True,3,21fb53b6c554bad4,21f953b6d554baf4
+train,train_6358.jpg,train,train_7623.jpg,False,2,69b3d0749034cc18,69b1d074b034cc18
