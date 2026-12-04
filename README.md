@@ -74,7 +74,7 @@ Before opening a Pull Request:
 
 ## 4. Private Hugging Face Hub Conventions (Shared Weights & FAISS Indices)
 
-We use one shared private Hugging Face Hub repository (`team29-iiith/retail-cv-bi-artifacts`) so Kaggle/Colab training runs are reproducible across all 4 laptops without Google Drive links or Git bloat.
+We use one shared private Hugging Face Hub repository (`nous-engine/retail-cv-bi-artifacts`) so Kaggle/Colab training runs are reproducible across all 4 laptops without Google Drive links or Git bloat.
 
 ```bash
 # Authenticate once (store token in .env as HF_TOKEN — never commit)

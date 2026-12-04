@@ -37,6 +37,6 @@
 * [x] Submitted unified `Team29_RetailCV_Capstone_Project_Proposal_v8.docx` and synced `Retail CV & BI` Gemini Notebook.
 * [x] Scaffolded `retail_project/` with `uv`, `Ruff`, `mypy`, `pytest`, GitHub Actions CI, `AGENTS.md`, `CLAUDE.md`, 4 `.agents/skills/`, `scripts/setup-worktree.sh`, Stage 0 `YuNet` privacy filter, and `D1`/`R1` audit converters.
 * [ ] Push repo to GitHub, enable `main` branch protection, and onboard Akshat, Jyotiman, and Rajesh.
-* [ ] Create shared private Hugging Face Hub repo (`team29-iiith/retail-cv-bi-artifacts`) for pinned weights and FAISS indices.
+* [ ] Create shared private Hugging Face Hub repo (`nous-engine/retail-cv-bi-artifacts`) for pinned weights and FAISS indices.
 * [ ] Run `D1` on full SKU-110K and `R1` on full RPC; commit `data/manifests/{splits,catalog}.csv` and `data/reports/`.
 * [ ] Complete preliminary YOLO subset run on SKU-110K + initial SQLAlchemy `M1` SQLite schema + host Ollama `/health/gpu` verification by **Sun, 6 Dec 2026**.
