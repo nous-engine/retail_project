@@ -1,8 +1,19 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
 language: "en-US"
 reviews:
   profile: "chill"
   high_level_summary: true
   review_status: true
+  auto_review:
+    enabled: false
+    drafts: false
+    auto_incremental_review: false
+    labels:
+      - "review-ready"
+    ignore_title_keywords:
+      - "[WIP]"
+      - "WIP:"
+      - "DO NOT MERGE"
   path_filters:
     - "!uv.lock"
     - "!data/manifests/**"

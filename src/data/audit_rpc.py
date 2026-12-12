@@ -24,6 +24,7 @@ import logging
 import math
 import random
 import re
+import shutil
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -247,7 +248,8 @@ def _render_class_qa_sheets(
                 canvas[y0 : y0 + tile_size, x0 : x0 + tile_size] = tile
 
         out_path = qa_dir / f"r1_class_qa_sheet_{sheet_idx // rows_per_sheet + 1:02d}.jpg"
-        cv2.imwrite(str(out_path), canvas)
+        if not cv2.imwrite(str(out_path), canvas):
+            raise OSError(f"Failed to write QA sheet image: {out_path}")
         sheets_rendered += 1
 
     return sheets_rendered
@@ -272,15 +274,9 @@ def audit_and_prepare_rpc(
 
     catalog_root = processed_dir / "catalog"
     eval_crops_root = processed_dir / "eval_crops"
-    catalog_root.mkdir(parents=True, exist_ok=True)
-    eval_crops_root.mkdir(parents=True, exist_ok=True)
-    manifests_dir.mkdir(parents=True, exist_ok=True)
-    reports_dir.mkdir(parents=True, exist_ok=True)
 
-    # Step 1: Load available splits & verify category schema consistency
+    # Step 1: Load available splits & derive canonical 0..N-1 mapping strictly from train
     loaded_splits: dict[str, dict[str, Any]] = {}
-    source_categories: dict[int, tuple[str, str]] = {}
-
     for split, filename in mapping_files.items():
         json_path = _resolve_annotation_path(raw_dir=raw_dir, ann_root=ann_root, filename=filename)
         if not json_path.is_file():
@@ -288,28 +284,60 @@ def audit_and_prepare_rpc(
                 raise FileNotFoundError(f"Required RPC train annotation missing: {json_path}")
             logger.warning("Optional RPC split file not found, skipping: %s", json_path)
             continue
-        coco = _load_coco_json(json_path)
-        loaded_splits[split] = coco
+        loaded_splits[split] = _load_coco_json(json_path)
+
+    if "train" not in loaded_splits:
+        raise FileNotFoundError("Required RPC 'train' split missing from split_files.")
+
+    source_categories: dict[int, tuple[str, str]] = {}
+    for cat in loaded_splits["train"]["categories"]:
+        src_id = int(cat["id"])
+        name = str(cat["name"]).strip()
+        supercat = str(cat.get("supercategory", "unknown")).strip()
+        if src_id in source_categories:
+            prev_name, _ = source_categories[src_id]
+            if prev_name != name:
+                raise ValueError(
+                    f"Category ID collision in train for source_id={src_id}: '{prev_name}' vs '{name}'"
+                )
+        else:
+            source_categories[src_id] = (name, supercat)
+
+    for split, coco in loaded_splits.items():
+        if split == "train":
+            continue
         for cat in coco["categories"]:
             src_id = int(cat["id"])
             name = str(cat["name"]).strip()
-            supercat = str(cat.get("supercategory", "unknown")).strip()
-            if src_id in source_categories:
-                prev_name, _ = source_categories[src_id]
-                if prev_name != name:
-                    raise ValueError(
-                        f"Category ID collision for source_id={src_id}: '{prev_name}' vs '{name}'"
-                    )
-            else:
-                source_categories[src_id] = (name, supercat)
+            if src_id not in source_categories:
+                raise ValueError(
+                    f"Split '{split}' contains category id={src_id} ('{name}') not present in train split."
+                )
+            prev_name, _ = source_categories[src_id]
+            if prev_name != name:
+                raise ValueError(
+                    f"Category ID collision in '{split}' for source_id={src_id}: '{prev_name}' vs '{name}'"
+                )
 
     # Deterministic 0..N-1 mapping sorted by source_category_id
     sorted_source_ids = sorted(source_categories.keys())
     src_to_canonical: dict[int, int] = {src_id: idx for idx, src_id in enumerate(sorted_source_ids)}
 
+    # Create/validate manifest & report output directories before deleting stale crop trees
+    manifests_dir.mkdir(parents=True, exist_ok=True)
+    reports_dir.mkdir(parents=True, exist_ok=True)
+
+    # Clean stale crops only after Step 1 split & category validation succeeds
+    if catalog_root.exists():
+        shutil.rmtree(catalog_root)
+    if eval_crops_root.exists():
+        shutil.rmtree(eval_crops_root)
+    catalog_root.mkdir(parents=True, exist_ok=True)
+    eval_crops_root.mkdir(parents=True, exist_ok=True)
+
     # Step 2: Validate images & annotations per split, extracting train catalog crops ONLY for train
     counts_by_split: dict[str, dict[int, int]] = {
-        split: defaultdict(int) for split in ("train", "val", "test")
+        split: defaultdict(int) for split in loaded_splits
     }
     invalid_records: list[dict[str, object]] = []
     eval_manifest_rows: list[dict[str, object]] = []
@@ -433,13 +461,13 @@ def audit_and_prepare_rpc(
                     continue
 
                 canonical_id = src_to_canonical[src_cat_id]
-                counts_by_split[split][canonical_id] += 1
 
                 ix1, iy1 = int(math.floor(x1)), int(math.floor(y1))
                 ix2, iy2 = int(math.ceil(x2)), int(math.ceil(y2))
                 crop: NDArray[np.uint8] = np.asarray(decoded[iy1:iy2, ix1:ix2], dtype=np.uint8)
                 if crop.size == 0:
                     continue
+                counts_by_split[split][canonical_id] += 1
                 if pad_crops_square:
                     crop = pad_to_square_crop(crop)
 
@@ -449,7 +477,8 @@ def audit_and_prepare_rpc(
                     class_dir = catalog_root / f"{canonical_id:03d}_{_slugify(cat_name)}"
                     class_dir.mkdir(parents=True, exist_ok=True)
                     crop_path = class_dir / f"img{img_id}_ann{ann_id}.jpg"
-                    cv2.imwrite(str(crop_path), crop)
+                    if not cv2.imwrite(str(crop_path), crop):
+                        raise OSError(f"Failed to write train catalog crop: {crop_path}")
                     catalog_crops_by_class[canonical_id].append(crop_path)
                     train_catalog_crops += 1
                 else:
@@ -461,8 +490,9 @@ def audit_and_prepare_rpc(
                         eval_crop_path = (
                             split_eval_dir / f"cls{canonical_id:03d}_img{img_id}_ann{ann_id}.jpg"
                         )
-                        cv2.imwrite(str(eval_crop_path), crop)
-                        crop_rel = str(eval_crop_path)
+                        if not cv2.imwrite(str(eval_crop_path), crop):
+                            raise OSError(f"Failed to write eval crop: {eval_crop_path}")
+                        crop_rel = eval_crop_path.relative_to(processed_dir).as_posix()
                         split_eval_count += 1
                     eval_manifest_rows.append(
                         {
@@ -500,8 +530,8 @@ def audit_and_prepare_rpc(
             category_name=cat_name,
             supercategory=supercat,
             train_count=counts_by_split["train"].get(canonical_id, 0),
-            val_count=counts_by_split["val"].get(canonical_id, 0),
-            test_count=counts_by_split["test"].get(canonical_id, 0),
+            val_count=counts_by_split.get("val", {}).get(canonical_id, 0),
+            test_count=counts_by_split.get("test", {}).get(canonical_id, 0),
             inverse_freq_weight=inv_w,
             normalized_weight=norm_w,
             sqrt_inverse_weight=sqrt_w,

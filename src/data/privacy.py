@@ -11,10 +11,14 @@ import argparse
 import hashlib
 import io
 import logging
+import shutil
+import tempfile
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from http.client import HTTPMessage
 from pathlib import Path
-from typing import Protocol
+from typing import IO, Protocol
 
 import cv2
 import numpy as np
@@ -28,6 +32,7 @@ YUNET_DEFAULT_URL = (
     "face_detection_yunet/face_detection_yunet_2023mar.onnx"
 )
 YUNET_DEFAULT_FILENAME = "face_detection_yunet_2023mar.onnx"
+DEFAULT_YUNET_SHA256 = "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4"
 
 BGRImage = NDArray[np.uint8]
 
@@ -131,13 +136,38 @@ def compute_sha256(file_path: Path, chunk_size: int = 1024 * 1024) -> str:
     return digest.hexdigest()
 
 
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject HTTP redirects that leave the https:// scheme."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: IO[bytes],
+        code: int,
+        msg: str,
+        headers: HTTPMessage,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        parsed = urllib.parse.urlparse(newurl)
+        if parsed.scheme.lower() != "https" or not parsed.netloc:
+            raise ValueError(
+                f"Only https:// redirect targets are permitted for fetch_yunet_model, got: {newurl!r}"
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def fetch_yunet_model(
     dest: Path,
     url: str = YUNET_DEFAULT_URL,
-    expected_sha256: str | None = None,
+    expected_sha256: str | None = DEFAULT_YUNET_SHA256,
     force: bool = False,
+    timeout: float = 60.0,
 ) -> tuple[Path, str]:
     """Download and verify the OpenCV YuNet ONNX face detection model atomically."""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        raise ValueError(f"Only https:// URLs are permitted for fetch_yunet_model, got: {url!r}")
+
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.is_file() and not force:
         actual = compute_sha256(dest)
@@ -147,9 +177,11 @@ def fetch_yunet_model(
             )
         return dest, actual
 
+    opener = urllib.request.build_opener(_HttpsOnlyRedirectHandler())
     tmp_path = dest.with_suffix(dest.suffix + ".tmp")
     try:
-        urllib.request.urlretrieve(url, tmp_path)
+        with opener.open(url, timeout=timeout) as resp, tmp_path.open("wb") as out_fh:
+            shutil.copyfileobj(resp, out_fh)
         actual = compute_sha256(tmp_path)
         if expected_sha256 is not None and actual.lower() != expected_sha256.lower():
             raise ValueError(
@@ -317,6 +349,9 @@ class FacePrivacyFilter:
         fourcc: str = "mp4v",
     ) -> VideoPrivacyReport:
         """Sanitize every frame of a video in RAM before writing the clean video container."""
+        if len(fourcc) != 4:
+            raise ValueError(f"fourcc must be a 4-character codec string, got {fourcc!r}")
+
         cap = cv2.VideoCapture(str(src_path))
         if not cap.isOpened():
             raise OSError(f"Unable to open video file: {src_path}")
@@ -329,33 +364,50 @@ class FacePrivacyFilter:
             raise ValueError(f"Invalid video dimensions ({width}x{height}) for {src_path}")
 
         dst_path.parent.mkdir(parents=True, exist_ok=True)
-        writer = cv2.VideoWriter(
-            str(dst_path),
-            cv2.VideoWriter.fourcc(fourcc[0], fourcc[1], fourcc[2], fourcc[3]),
-            fps,
-            (width, height),
-        )
-        if not writer.isOpened():
-            cap.release()
-            raise OSError(f"Unable to open VideoWriter for: {dst_path}")
+        with tempfile.NamedTemporaryFile(
+            dir=dst_path.parent,
+            prefix=f".{dst_path.stem}_",
+            suffix=dst_path.suffix or ".mp4",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
 
         frames_processed = 0
         frames_with_faces = 0
         total_faces = 0
         try:
-            while True:
-                ok, frame = cap.read()
-                if not ok:
-                    break
-                sanitized, faces = self.blur_faces_in_ram(np.asarray(frame, dtype=np.uint8))
-                writer.write(sanitized)
-                frames_processed += 1
-                if faces:
-                    frames_with_faces += 1
-                    total_faces += len(faces)
+            writer: cv2.VideoWriter | None = None
+            try:
+                writer = cv2.VideoWriter(
+                    str(tmp_path),
+                    cv2.VideoWriter.fourcc(fourcc[0], fourcc[1], fourcc[2], fourcc[3]),
+                    fps,
+                    (width, height),
+                )
+                if not writer.isOpened():
+                    raise OSError(f"Unable to open VideoWriter for: {dst_path}")
+
+                while True:
+                    ok, frame = cap.read()
+                    if not ok:
+                        break
+                    sanitized, faces = self.blur_faces_in_ram(np.asarray(frame, dtype=np.uint8))
+                    writer.write(sanitized)
+                    frames_processed += 1
+                    if faces:
+                        frames_with_faces += 1
+                        total_faces += len(faces)
+            finally:
+                cap.release()
+                if writer is not None:
+                    writer.release()
+
+            if frames_processed == 0:
+                raise ValueError(f"Video contained zero readable frames: {src_path}")
+
+            tmp_path.replace(dst_path)
         finally:
-            cap.release()
-            writer.release()
+            tmp_path.unlink(missing_ok=True)
 
         return VideoPrivacyReport(
             camera_id=camera_id,
@@ -383,7 +435,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Destination path for YuNet ONNX weights.",
     )
     p_fetch.add_argument("--url", type=str, default=YUNET_DEFAULT_URL)
-    p_fetch.add_argument("--sha256", type=str, default=None)
+    p_fetch.add_argument("--sha256", type=str, default=DEFAULT_YUNET_SHA256)
     p_fetch.add_argument("--force", action="store_true")
 
     p_img = sub.add_parser("sanitize-image", help="Blur faces and strip EXIF on a shelf image.")

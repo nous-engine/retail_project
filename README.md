@@ -34,6 +34,11 @@ Every PR is automatically checked by GitHub Actions CI and **CodeRabbit OSS Free
 
 > **Strict Boundary:** Free hosted coding endpoints may only access public repo code and synthetic test fixtures—never `.env` tokens or private store `I2` media. Never route coding agents to local Ollama (`localhost:11434`).
 
+#### Two-Step PR Review Flow (Save CodeRabbit Quota & Keep `PROJECT_STATE.md` Clean)
+1. **Open WIP PRs as Draft** so GitHub Actions CI runs while CodeRabbit OSS stays paused.
+2. **Run local review + verification:** Run `opencode` and invoke `/review` (or ask `agy`/Cline for a read-only `git diff` review against `AGENTS.md`), then run `make agent-verify`.
+3. **Trigger one CodeRabbit review:** Mark the PR ready for review and add the `review-ready` label (configured in `.coderabbit.yaml`). Keep `PROJECT_STATE.md` single-curated by Akshat—report verified SHAs, run IDs, and metrics in the PR description instead.
+
 <details>
 <summary><strong>Entry-Level Retail Edge GPU (&gt;= 6 GB VRAM) &amp; WSL2 Notes</strong></summary>
 

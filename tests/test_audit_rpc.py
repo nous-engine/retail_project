@@ -6,6 +6,7 @@ import csv
 import json
 from pathlib import Path
 
+import pytest
 from src.data.audit_rpc import audit_and_prepare_rpc
 
 from tests.conftest import make_synthetic_shelf_bgr, save_synthetic_jpg
@@ -131,3 +132,76 @@ def test_r1_root_level_annotation_json_discovery(tmp_path: Path) -> None:
     assert result.train_catalog_crops == 5
     assert result.eval_crops_by_split == {"val": 1}
     assert result.invalid_annotations == 1
+
+
+def test_r1_eval_manifest_uses_relative_crop_paths_and_clears_stale_files(tmp_path: Path) -> None:
+    """Verify rpc_eval_manifest.csv stores paths relative to processed_dir and clears stale dirs."""
+    raw_dir = tmp_path / "raw" / "rpc"
+    processed_dir = tmp_path / "processed" / "recognition"
+    manifests_dir = tmp_path / "manifests"
+    reports_dir = tmp_path / "reports"
+    qa_dir = tmp_path / "qa"
+
+    _build_mock_rpc(raw_dir)
+
+    stale_catalog = processed_dir / "catalog" / "999_stale" / "stale.jpg"
+    stale_eval = processed_dir / "eval_crops" / "val" / "stale.jpg"
+    stale_catalog.parent.mkdir(parents=True, exist_ok=True)
+    stale_eval.parent.mkdir(parents=True, exist_ok=True)
+    stale_catalog.write_bytes(b"stale")
+    stale_eval.write_bytes(b"stale")
+
+    result = audit_and_prepare_rpc(
+        raw_dir=raw_dir,
+        processed_dir=processed_dir,
+        manifests_dir=manifests_dir,
+        reports_dir=reports_dir,
+        qa_dir=qa_dir,
+        seed=42,
+    )
+
+    assert not stale_catalog.exists()
+    assert not stale_eval.exists()
+
+    with result.eval_manifest_path.open("r", encoding="utf-8") as fh:
+        eval_rows = list(csv.DictReader(fh))
+    assert len(eval_rows) == 1
+    crop_rel = eval_rows[0]["crop_path"]
+    assert not Path(crop_rel).is_absolute()
+    assert crop_rel.startswith("eval_crops/val/")
+    assert (processed_dir / crop_rel).is_file()
+
+
+def test_r1_rejects_val_category_missing_from_train(tmp_path: Path) -> None:
+    """Category IDs in val/test not present in train must fail fast with ValueError."""
+    raw_dir = tmp_path / "raw" / "rpc"
+    processed_dir = tmp_path / "processed" / "recognition"
+    manifests_dir = tmp_path / "manifests"
+    reports_dir = tmp_path / "reports"
+    qa_dir = tmp_path / "qa"
+
+    _build_mock_rpc(raw_dir)
+    val_json_path = raw_dir / "annotations" / "instances_val2019.json"
+    val_coco = json.loads(val_json_path.read_text(encoding="utf-8"))
+    val_coco["categories"].append({"id": 999, "name": "Unseen Val SKU", "supercategory": "snack"})
+    val_json_path.write_text(json.dumps(val_coco), encoding="utf-8")
+
+    existing_catalog = processed_dir / "catalog" / "000_existing" / "keep.jpg"
+    existing_eval = processed_dir / "eval_crops" / "val" / "keep.jpg"
+    existing_catalog.parent.mkdir(parents=True, exist_ok=True)
+    existing_eval.parent.mkdir(parents=True, exist_ok=True)
+    existing_catalog.write_bytes(b"keep")
+    existing_eval.write_bytes(b"keep")
+
+    with pytest.raises(ValueError, match="not present in train split"):
+        audit_and_prepare_rpc(
+            raw_dir=raw_dir,
+            processed_dir=processed_dir,
+            manifests_dir=manifests_dir,
+            reports_dir=reports_dir,
+            qa_dir=qa_dir,
+            seed=42,
+        )
+
+    assert existing_catalog.is_file()
+    assert existing_eval.is_file()
