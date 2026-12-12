@@ -1,0 +1,23 @@
+language: "en-US"
+reviews:
+  profile: "chill"
+  high_level_summary: true
+  review_status: true
+  path_filters:
+    - "!uv.lock"
+    - "!data/manifests/**"
+    - "!data/reports/**"
+  path_instructions:
+    - path: "src/data/**"
+      instructions: |
+        - Enforce strict taxonomy separation: SKU-110K is 1-class generic product=0; RPC is a separate 200-category catalog (train exemplars only, no val/test leakage).
+        - Stage 0 YuNet privacy must blur faces and strip EXIF in RAM before disk writes or external egress.
+        - Never commit raw datasets, weights (.pt/.onnx/.faiss), or real Indian store photos.
+    - path: "src/inventory/**"
+      instructions: |
+        - Camera observations must be append-only and NEVER directly mutate inventory_ledger.
+        - Maintain dual-dialect SQLAlchemy 2.0 compatibility (SQLite WAL + PostgreSQL 16) and atomic paired backroom-debit + shelf-credit transfers.
+        - Flag any SQL or role change that could weaken bi_readonly SELECT-only isolation.
+    - path: "src/inference/**"
+      instructions: |
+        - Preserve >= 6 GB retail edge GPU VRAM discipline: single-worker GPU mutex, think=False, num_ctx=4096, and 100% GPU residency verification via /api/ps.
