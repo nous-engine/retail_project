@@ -4,8 +4,10 @@ IIIT-Hyderabad & TalentSprint AIML Batch 27 (PGCP) Capstone Project 3 — dense 
 
 ## Team Quickstart (Windows, macOS & Linux)
 
+**Prerequisites:** Git and [`uv`](https://docs.astral.sh/uv/getting-started/installation/). On **Windows**, run the commands below in **WSL2** or **Git Bash** (if using native **PowerShell** without `make`, substitute `Copy-Item .env.example .env` and run `uv run ruff check . ; uv run mypy src ; uv run pytest -ra`).
+
 ```bash
-git clone [https://github.com/nous-engine/retail_project.git](https://github.com/nous-engine/retail_project.git)
+git clone https://github.com/nous-engine/retail_project.git
 cd retail_project
 uv sync --frozen --group dev --extra hf
 cp .env.example .env   # Add your repo-scoped HF_TOKEN for nous-engine/retail-cv-bi-artifacts

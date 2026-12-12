@@ -11,7 +11,7 @@ reviews:
     - path: "src/data/**"
       instructions: |
         - Enforce strict taxonomy separation: SKU-110K is 1-class generic product=0; RPC is a separate 200-category catalog (train exemplars only, no val/test leakage).
-        - Stage 0 YuNet privacy must blur faces and strip EXIF in RAM before disk writes or external egress.
+        - Stage 0 YuNet privacy (face blur + EXIF strip in RAM before disk writes or external egress) applies to real-world store shelf/aisle media (I2 custom store data and live camera ingestion). Public academic benchmarks (SKU-110K, RPC) are explicitly exempt so product packaging artwork is not blurred.
         - Never commit raw datasets, weights (.pt/.onnx/.faiss), or real Indian store photos.
     - path: "src/inventory/**"
       instructions: |

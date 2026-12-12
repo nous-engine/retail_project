@@ -10,7 +10,8 @@
       ".env.*": "deny",
       ".env.example": "allow",
       "data/raw/**": "deny",
-      "data/indian_store/**": "deny"
+      "data/indian_store/**": "deny",
+      "data/hf_cache/**": "deny"
     },
     "edit": {
       "*": "allow",
@@ -21,13 +22,16 @@
     },
     "bash": {
       "*": "ask",
-      "git status*": "allow",
-      "git diff*": "allow",
-      "git log*": "allow",
-      "make check*": "allow",
-      "make agent-verify*": "allow",
-      "uv run ruff*": "allow",
-      "uv run mypy*": "allow",
+      "git status": "allow",
+      "git status --short": "allow",
+      "git diff --stat": "allow",
+      "git diff --name-only": "allow",
+      "git log --oneline -n 10": "allow",
+      "make check": "allow",
+      "make agent-verify": "allow",
+      "uv run ruff check .": "allow",
+      "uv run ruff format --check .": "allow",
+      "uv run mypy src": "allow",
       "uv run pytest*": "allow",
       "git push --force*": "deny",
       "git push origin main*": "deny",
