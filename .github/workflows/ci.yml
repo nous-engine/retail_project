@@ -1,5 +1,8 @@
 name: CI — Quality, Tests & Security
 
+permissions:
+  contents: read
+
 on:
   pull_request:
     branches: [main]
@@ -21,6 +24,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Guard public-repo boundary (no private data or binary artifacts)
+        run: |
+          forbidden=$(git ls-files | grep -v '\.gitkeep$' | grep -iE '^(data/indian_store/|data/hf_cache/)|.*\.(pt|onnx|faiss)$' || true)
+          if [ -n "$forbidden" ]; then
+            echo "::error::Forbidden tracked files matched public-repo boundary:"
+            echo "$forbidden"
+            exit 1
+          fi
+
       - name: Install uv
         uses: astral-sh/setup-uv@v4
         with:
@@ -31,7 +43,7 @@ jobs:
         run: uv python install 3.11
 
       - name: Sync dependencies (frozen lockfile)
-        run: uv sync --frozen --group dev
+        run: uv sync --frozen --group dev --extra hf
 
       - name: Ruff lint
         run: uv run ruff check .

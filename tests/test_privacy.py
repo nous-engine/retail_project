@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
+import urllib.request
 from pathlib import Path
 
 import cv2
@@ -10,10 +12,12 @@ import numpy as np
 import pytest
 from PIL import Image
 from src.data.privacy import (
+    DEFAULT_YUNET_SHA256,
     BGRImage,
     FaceBox,
     FacePrivacyFilter,
     compute_sha256,
+    fetch_yunet_model,
     strip_exif_and_decode,
 )
 
@@ -122,3 +126,86 @@ def test_compute_sha256_deterministic(tmp_path: Path) -> None:
     digest = compute_sha256(sample)
     assert len(digest) == 64
     assert digest == compute_sha256(sample)
+
+
+@pytest.mark.parametrize(
+    "bad_url", ["http://example.com/model.onnx", "file:///etc/passwd", "ftp://host/m.onnx"]
+)
+def test_fetch_yunet_model_rejects_non_https_urls(tmp_path: Path, bad_url: str) -> None:
+    """Only https:// URLs are permitted for YuNet weight downloads."""
+    with pytest.raises(ValueError, match="https://"):
+        fetch_yunet_model(dest=tmp_path / "yunet.onnx", url=bad_url)
+
+
+def test_fetch_yunet_model_verifies_sha256(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """fetch_yunet_model downloads via urlopen, verifies SHA-256, and rejects mismatches."""
+    payload = b"synthetic-yunet-onnx-bytes"
+    expected = hashlib.sha256(payload).hexdigest()
+    assert len(DEFAULT_YUNET_SHA256) == 64
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            self.close()
+
+    def _fake_urlopen(url: str, timeout: float = 60.0) -> _FakeResp:
+        assert url.startswith("https://")
+        assert timeout > 0
+        return _FakeResp(payload)
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+
+    dest = tmp_path / "models" / "yunet.onnx"
+    out_path, actual = fetch_yunet_model(dest=dest, expected_sha256=expected)
+    assert out_path == dest
+    assert actual == expected
+    assert dest.read_bytes() == payload
+    assert dest.with_suffix(".onnx.sha256").is_file()
+
+    # Mismatch against default/wrong SHA must fail and not overwrite destination
+    bad_dest = tmp_path / "models" / "bad_yunet.onnx"
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        fetch_yunet_model(dest=bad_dest)
+    assert not bad_dest.exists()
+    assert not bad_dest.with_suffix(".onnx.tmp").exists()
+
+
+def test_sanitize_video_file_validates_fourcc_and_zero_frames(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reject invalid fourcc codes and zero-frame videos without leaving partial output."""
+    privacy_filter = FacePrivacyFilter(detector=_StubFaceDetector([]))
+    src_video = tmp_path / "empty.mp4"
+    dst_video = tmp_path / "out.mp4"
+
+    with pytest.raises(ValueError, match="4-character"):
+        privacy_filter.sanitize_video_file(src_video, dst_video, camera_id="cam1", fourcc="mp4")
+
+    class _ZeroFrameCapture:
+        def isOpened(self) -> bool:
+            return True
+
+        def get(self, prop_id: int) -> float:
+            if prop_id == cv2.CAP_PROP_FPS:
+                return 15.0
+            if prop_id == cv2.CAP_PROP_FRAME_WIDTH:
+                return 160.0
+            if prop_id == cv2.CAP_PROP_FRAME_HEIGHT:
+                return 120.0
+            return 0.0
+
+        def read(self) -> tuple[bool, None]:
+            return False, None
+
+        def release(self) -> None:
+            return None
+
+    monkeypatch.setattr(cv2, "VideoCapture", lambda _path: _ZeroFrameCapture())
+
+    with pytest.raises(ValueError, match="zero readable frames"):
+        privacy_filter.sanitize_video_file(src_video, dst_video, camera_id="cam1")
+
+    assert not dst_video.exists()
+    assert list(tmp_path.glob("*.tmp*")) == []

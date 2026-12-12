@@ -6,7 +6,7 @@ lock:
 	$(UV) lock
 
 sync:
-	$(UV) sync --frozen --group dev
+	$(UV) sync --frozen --group dev --extra hf
 
 lint:
 	$(UV) run ruff check .

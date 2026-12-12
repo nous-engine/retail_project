@@ -8,10 +8,17 @@
       "*": "allow",
       ".env": "deny",
       ".env.*": "deny",
+      "**/.env": "deny",
+      "**/.env.*": "deny",
       ".env.example": "allow",
       "data/raw/**": "deny",
+      "data/processed/**": "deny",
       "data/indian_store/**": "deny",
-      "data/hf_cache/**": "deny"
+      "data/hf_cache/**": "deny",
+      "checkpoints/**": "deny",
+      "results/qualitative/**": "deny",
+      "**/*.db": "deny",
+      "**/*.sqlite*": "deny"
     },
     "edit": {
       "*": "allow",
