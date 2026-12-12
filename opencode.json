@@ -1,0 +1,41 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": ["@upstash/context7-opencode"],
+  "permission": {
+    "external_directory": "deny",
+    "doom_loop": "ask",
+    "read": {
+      "*": "allow",
+      ".env": "deny",
+      ".env.*": "deny",
+      ".env.example": "allow",
+      "data/raw/**": "deny",
+      "data/indian_store/**": "deny",
+      "data/hf_cache/**": "deny"
+    },
+    "edit": {
+      "*": "allow",
+      "tests/**": "ask",
+      "evals/manifests/**": "deny",
+      ".github/workflows/**": "deny",
+      ".env*": "deny"
+    },
+    "bash": {
+      "*": "ask",
+      "git status": "allow",
+      "git status --short": "allow",
+      "git diff --stat": "allow",
+      "git diff --name-only": "allow",
+      "git log --oneline -n 10": "allow",
+      "make check": "allow",
+      "make agent-verify": "allow",
+      "uv run ruff check .": "allow",
+      "uv run ruff format --check .": "allow",
+      "uv run mypy src": "allow",
+      "uv run pytest*": "allow",
+      "git push --force*": "deny",
+      "git push origin main*": "deny",
+      "rm -rf*": "deny"
+    }
+  }
+}

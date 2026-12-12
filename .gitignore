@@ -61,3 +61,7 @@ results/plots/**
 .idea/
 .DS_Store
 Thumbs.db
+
+# Large manifests hosted on Private HF Hub (pull via make hf-pull)
+data/manifests/rpc_eval_manifest.csv
+data/hf_cache/

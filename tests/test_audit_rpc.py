@@ -11,10 +11,10 @@ from src.data.audit_rpc import audit_and_prepare_rpc
 from tests.conftest import make_synthetic_shelf_bgr, save_synthetic_jpg
 
 
-def _build_mock_rpc(raw_dir: Path) -> None:
+def _build_mock_rpc(raw_dir: Path, *, root_level_annotations: bool = False) -> None:
     """Create a synthetic imbalanced RPC COCO dataset across train and val splits."""
     img_root = raw_dir / "images"
-    ann_root = raw_dir / "annotations"
+    ann_root = raw_dir if root_level_annotations else raw_dir / "annotations"
     ann_root.mkdir(parents=True, exist_ok=True)
 
     categories = [
@@ -103,3 +103,31 @@ def test_r1_deterministic_mapping_imbalance_weights_and_no_eval_leakage(tmp_path
     eval_files = list((processed_dir / "eval_crops" / "val").rglob("*.jpg"))
     assert len(eval_files) == 1
     assert "img900" in eval_files[0].name
+
+
+def test_r1_root_level_annotation_json_discovery(tmp_path: Path) -> None:
+    """Verify COCO annotation JSONs placed directly under raw_dir are discovered."""
+    raw_dir = tmp_path / "raw" / "rpc"
+    processed_dir = tmp_path / "processed" / "recognition"
+    manifests_dir = tmp_path / "manifests"
+    reports_dir = tmp_path / "reports"
+    qa_dir = tmp_path / "qa"
+
+    _build_mock_rpc(raw_dir, root_level_annotations=True)
+    assert not (raw_dir / "annotations").exists()
+    assert (raw_dir / "instances_train2019.json").is_file()
+    assert (raw_dir / "instances_val2019.json").is_file()
+
+    result = audit_and_prepare_rpc(
+        raw_dir=raw_dir,
+        processed_dir=processed_dir,
+        manifests_dir=manifests_dir,
+        reports_dir=reports_dir,
+        qa_dir=qa_dir,
+        seed=42,
+    )
+
+    assert result.num_categories == 2
+    assert result.train_catalog_crops == 5
+    assert result.eval_crops_by_split == {"val": 1}
+    assert result.invalid_annotations == 1

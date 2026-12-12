@@ -86,6 +86,18 @@ def _load_coco_json(path: Path) -> dict[str, Any]:
     return data
 
 
+def _resolve_annotation_path(raw_dir: Path, ann_root: Path, filename: str) -> Path:
+    """Check `annotations/<filename>` first, falling back to `<raw_dir>/<filename>`."""
+    candidates = [
+        ann_root / filename,
+        raw_dir / filename,
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return candidates[0]
+
+
 def _resolve_image_path(images_root: Path, split: str, file_name: str) -> Path:
     """Support flat `images/<file>` or split-nested `images/<split>/<file>` layouts."""
     candidates = [
@@ -270,7 +282,7 @@ def audit_and_prepare_rpc(
     source_categories: dict[int, tuple[str, str]] = {}
 
     for split, filename in mapping_files.items():
-        json_path = ann_root / filename
+        json_path = _resolve_annotation_path(raw_dir=raw_dir, ann_root=ann_root, filename=filename)
         if not json_path.is_file():
             if split == "train":
                 raise FileNotFoundError(f"Required RPC train annotation missing: {json_path}")

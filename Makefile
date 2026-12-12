@@ -1,4 +1,4 @@
-.PHONY: lock sync lint format typecheck test check fetch-yunet audit-sku110k audit-rpc clean
+.PHONY: lock sync lint format typecheck test check fetch-yunet audit-sku110k audit-rpc clean agent-verify hf-push hf-pull
 
 UV ?= uv
 
@@ -46,3 +46,15 @@ audit-rpc:
 
 clean:
 	rm -rf .pytest_cache .mypy_cache .ruff_cache htmlcov .coverage
+
+agent-verify: lint typecheck
+	$(UV) run pytest -ra
+	@if command -v gitleaks >/dev/null 2>&1; then gitleaks detect --source . --no-banner; else echo "gitleaks not installed locally (enforced in GitHub CI)"; fi
+
+hf-push:
+	@test -n "$(LOCAL)" && test -n "$(REMOTE)" || (echo "Usage: make hf-push LOCAL=path/file REMOTE=hf/path MSG='commit msg'" && exit 1)
+	$(UV) run --env-file .env python -m src.data.hf_registry push --local-path "$(LOCAL)" --path-in-repo "$(REMOTE)" --message "$(or $(MSG),chore: upload artifact)"
+
+hf-pull:
+	@test -n "$(REMOTE)" && test -n "$(REV)" || (echo "Usage: make hf-pull REMOTE=hf/path REV=<commit_sha> [DEST=data/hf_cache]" && exit 1)
+	$(UV) run --env-file .env python -m src.data.hf_registry pull --path-in-repo "$(REMOTE)" --revision "$(REV)" --local-dir "$(or $(DEST),data/hf_cache)"
