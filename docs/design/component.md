@@ -1,6 +1,6 @@
 # How Kaggle, GitHub, and Hugging Face Fit Together
 
-**The application repo contains the code, Kaggle runs model experiments, and the private Hugging Face registry delivers the resulting model files to the local app.** The final demo runs on a workstation. Once the model files are downloaded, a live Kaggle session and a Hugging Face inference endpoint are unnecessary. [Architecture](design.md) · [Project overview](overview.md)
+**The application repo contains the code, Kaggle runs model experiments, and the private Hugging Face registry delivers the resulting model files to the local app.** The final demo runs on a workstation. Once the model files are downloaded, a live Kaggle session and a Hugging Face inference endpoint are unnecessary. [Architecture](design.md) · [Project overview](../../README.md)
 
 ```mermaid
 flowchart LR
@@ -53,4 +53,4 @@ uv run --env-file .env python -m src.data.hf_registry pull \
 - **A working local demo.** Staff upload shelf media in Streamlit. FastAPI runs the privacy filter and vision pipeline locally and saves timestamped observations in PostgreSQL. The dashboard displays counts and alerts. Ollama serves local product-label drafts and BI responses. LangGraph supports the planned manager-approved replenishment workflow.
 - **A report tied to the same release.** Link the run manifests and held-out evaluation results so the team can explain which models were used, how well they counted, and how the two workflows compared.
 
-Hugging Face also appears in the proposal as an optional synthetic-data web preview. The private **Hub registry** is the artifact store used by the training-to-demo workflow. The capstone’s primary deployment is the local workstation. [Team 29 proposal](Team29_RetailCV_Capstone_Project_Proposal_v8.pdf) · [Milestone tracker](../../PROJECT_STATE.md)
+Hugging Face also appears in the proposal as an optional synthetic-data web preview. The private **Hub registry** is the artifact store used by the training-to-demo workflow. The capstone’s primary deployment is the local workstation. [Team 29 Proposal v8](https://github.com/nous-engine/retail_project/releases/download/v0.1-proposal/Team29_RetailCV_Capstone_Project_Proposal_v8.pdf) · [Milestone tracker](../../PROJECT_STATE.md)

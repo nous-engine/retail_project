@@ -1,6 +1,6 @@
 # Capstone Terminology
 
-Start with the [project overview](overview.md) for the store problem and the [architecture diagrams](design.md) for how the components fit together. This glossary explains the terms used in the proposal, configs, and experiment reports.
+Start with the [project overview](../../README.md) for the store problem and the [architecture diagrams](design.md) for how the components fit together. This glossary explains the terms used in the proposal, configs, and experiment reports.
 
 ## Retail and datasets
 
@@ -45,9 +45,9 @@ Start with the [project overview](overview.md) for the store problem and the [ar
 | **AUROC / OSCR (Open Set Classification Rate)** | AUROC measures how well a score separates known and unknown items across thresholds. The OSCR curve relates correct classification of known items to false acceptance of unknown items, so it checks identification and rejection together. |
 | **Baseline / ablation** | A baseline is the reference model or workflow. An ablation changes one factor at a time, such as detector resolution or retrieval encoder, to measure its effect. |
 | **Run manifest / MLflow** | The manifest records experiment settings, results, and artifact references. MLflow is the planned local experiment tracker for runs and trace data. |
-| **Experiment IDs** | `D1–D4` cover detection, `R1–R7` recognition, `I1–I2` integrated tests, `M1` inventory, `B1` read-only BI, and `G1–G5` the agent and workflow comparison. Full definitions are in the [mentor’s experiment brief](Retail_Automation_Detailed_Project.pdf). |
+| **Experiment IDs** | `D1–D4` cover detection, `R1–R7` recognition, `I1–I2` integrated tests, `M1` inventory, `B1` read-only BI, and `G1–G5` the agent and workflow comparison. Full definitions are in the mentor’s experiment brief. |
 
-**Why report mAP and MAE together?** In CP1, raising detection confidence from `0.15` to `0.25` moved `mAP@50` from 0.7663 to 0.7317 while count MAE fell from 60.2 to 23.3 packages per image. Both figures came from the preliminary validation subset. [CP1 run manifest](../../evals/manifests/cp1_yolo11n_subset.json) · [Goldman et al. paper](Goldman_Precise_Detection_in_Densely_Packed_Scenes_CVPR_2019_paper_ProsferAnoop.pdf)
+**Why report mAP and MAE together?** In CP1, raising detection confidence from `0.15` to `0.25` moved `mAP@50` from 0.7663 to 0.7317 while count MAE fell from 60.2 to 23.3 packages per image. Both figures came from the preliminary validation subset. [CP1 run manifest](../../evals/manifests/cp1_yolo11n_subset.json) · [Goldman et al. (CVPR 2019)](https://arxiv.org/abs/1904.00853)
 
 ## Training and runtime
 
@@ -76,4 +76,4 @@ Start with the [project overview](overview.md) for the store problem and the [ar
 | **RBAC (Role-Based Access Control) / `bi_readonly`** | Permissions follow the person’s or service’s role. The planned restricted database role allows BI queries, while the backend checks manager authorization before approved actions. |
 | **SQLite / PostgreSQL / SQLAlchemy / Alembic** | SQLite is the current local database setup. PostgreSQL is planned for the deployed demo. SQLAlchemy defines and queries the tables, while Alembic will version and apply schema changes. |
 
-See the [submitted proposal](Team29_RetailCV_Capstone_Project_Proposal_v8.pdf) for the agreed scope and the [project tracker](../../PROJECT_STATE.md) for what has been delivered at each checkpoint.
+See the [Team 29 Proposal v8](https://github.com/nous-engine/retail_project/releases/download/v0.1-proposal/Team29_RetailCV_Capstone_Project_Proposal_v8.pdf) for the agreed scope and the [project tracker](../../PROJECT_STATE.md) for what has been delivered at each checkpoint.
