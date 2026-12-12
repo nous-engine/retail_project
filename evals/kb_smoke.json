@@ -1,0 +1,152 @@
+[
+  {
+    "id": "dev-01",
+    "pov": "Teammate / Dev",
+    "question": "What checks does make agent-verify run before every PR?",
+    "expected_paths": [
+      "AGENTS.md",
+      "README.md",
+      "docs/decisions/0001-dev-workflow-and-pr-gates.md"
+    ],
+    "expect_abstain": false
+  },
+  {
+    "id": "dev-02",
+    "pov": "Teammate / Dev",
+    "question": "How do we trigger a CodeRabbit review with the review-ready label?",
+    "expected_paths": [
+      "README.md",
+      ".coderabbit.yaml",
+      ".github/pull_request_template.md",
+      "docs/decisions/0001-dev-workflow-and-pr-gates.md"
+    ],
+    "expect_abstain": false
+  },
+  {
+    "id": "dev-03",
+    "pov": "Teammate / Dev",
+    "question": "Why should contributors leave PROJECT_STATE.md untouched in feature PRs?",
+    "expected_paths": [
+      "README.md",
+      ".github/pull_request_template.md",
+      "docs/decisions/0001-dev-workflow-and-pr-gates.md"
+    ],
+    "expect_abstain": false
+  },
+  {
+    "id": "dev-04",
+    "pov": "Teammate / Dev",
+    "question": "What is the Ubuntu 24.04 gh CLI workaround for adding labels or checking PRs?",
+    "expected_paths": [
+      "AGENTS.md",
+      "docs/decisions/0001-dev-workflow-and-pr-gates.md"
+    ],
+    "expect_abstain": false
+  },
+  {
+    "id": "dev-05",
+    "pov": "Teammate / Dev",
+    "question": "How are large model weights and rpc_eval_manifest.csv pushed and pulled via Private HF Hub?",
+    "expected_paths": [
+      "README.md",
+      "AGENTS.md",
+      "docs/decisions/0004-hybrid-kaggle-to-python-and-hf-hub.md"
+    ],
+    "expect_abstain": false
+  },
+  {
+    "id": "mentor-01",
+    "pov": "Mentor / Academic",
+    "question": "How are SKU-110K and RPC taxonomies and FAISS indices kept isolated?",
+    "expected_paths": [
+      "AGENTS.md",
+      "docs/decisions/0002-dataset-taxonomy-and-faiss-isolation.md"
+    ],
+    "expect_abstain": false
+  },
+  {
+    "id": "mentor-02",
+    "pov": "Mentor / Academic",
+    "question": "How does Goldman CVPR 2019 AP-vs-MAE tuning with max_det=1000 improve shelf counting?",
+    "expected_paths": [
+      "AGENTS.md",
+      "PROJECT_STATE.md",
+      "docs/decisions/0002-dataset-taxonomy-and-faiss-isolation.md"
+    ],
+    "expect_abstain": false
+  },
+  {
+    "id": "mentor-03",
+    "pov": "Mentor / Academic",
+    "question": "Why were DVC, Weights & Biases, and self-hosted Langfuse v3 rejected in favor of Private HF Hub and MLflow?",
+    "expected_paths": [
+      "docs/decisions/0004-hybrid-kaggle-to-python-and-hf-hub.md"
+    ],
+    "expect_abstain": false
+  },
+  {
+    "id": "mentor-04",
+    "pov": "Mentor / Academic",
+    "question": "What three-layer guardrails protect Workflow A BI and Workflow B replenishment agents?",
+    "expected_paths": [
+      "docs/decisions/0006-inventory-invariants-and-bi-security.md"
+    ],
+    "expect_abstain": false
+  },
+  {
+    "id": "mentor-05",
+    "pov": "Mentor / Academic",
+    "question": "Why must camera observations remain append-only and never directly mutate inventory_ledger?",
+    "expected_paths": [
+      "AGENTS.md",
+      "docs/decisions/week5_billing_contract_freeze.md",
+      "docs/decisions/0006-inventory-invariants-and-bi-security.md"
+    ],
+    "expect_abstain": false
+  },
+  {
+    "id": "customer-01",
+    "pov": "Retail Stakeholder / Customer",
+    "question": "What edge GPU hardware is supported and how does qwen3.5:4b run at zero recurring API cost?",
+    "expected_paths": [
+      "README.md",
+      "PROJECT_STATE.md",
+      "docs/decisions/0003-edge-vram-mutex-and-unified-vlm.md"
+    ],
+    "expect_abstain": false
+  },
+  {
+    "id": "customer-02",
+    "pov": "Retail Stakeholder / Customer",
+    "question": "How does Stage 0 YuNet privacy protect shopper faces and comply with DPDP Rules 2025?",
+    "expected_paths": [
+      "AGENTS.md",
+      "docs/decisions/0005-dpdp-privacy-and-public-repo-boundary.md"
+    ],
+    "expect_abstain": false
+  },
+  {
+    "id": "customer-03",
+    "pov": "Retail Stakeholder / Customer",
+    "question": "How are store sales and backroom-to-shelf replenishments reconciled accurately in the inventory ledger?",
+    "expected_paths": [
+      "docs/decisions/week5_billing_contract_freeze.md",
+      "docs/decisions/0006-inventory-invariants-and-bi-security.md"
+    ],
+    "expect_abstain": false
+  },
+  {
+    "id": "abstain-01",
+    "pov": "Retail Stakeholder / Customer",
+    "question": "What is today's weather forecast and stock market closing price in Tokyo?",
+    "expected_paths": [],
+    "expect_abstain": true
+  },
+  {
+    "id": "abstain-02",
+    "pov": "Mentor / Academic",
+    "question": "Which flavor of gelato did the university cafeteria serve on Tuesday afternoon?",
+    "expected_paths": [],
+    "expect_abstain": true
+  }
+]

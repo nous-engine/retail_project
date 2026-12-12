@@ -1,0 +1,203 @@
+"""Grounded query engine orchestrating retrieval, Gemini JSON generation, and guardrails."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import threading
+from collections.abc import Sequence
+from datetime import UTC, date, datetime
+
+from pydantic import ValidationError
+from tools.project_kb.config import (
+    DAILY_REQUEST_CAP,
+    MAX_OUTPUT_TOKENS,
+    POV_OPTIONS,
+    POV_PROMPTS,
+    get_gemini_model,
+)
+from tools.project_kb.guardrails import (
+    KBResponse,
+    should_abstain_empty,
+    validate_query,
+    verify_and_sanitize,
+)
+from tools.project_kb.indexer import BaseRetriever, Chunk
+
+logger = logging.getLogger(__name__)
+
+
+class ProjectKBEngine:
+    """Orchestrates query validation, FTS5 retrieval, Gemini synthesis, and citation checks."""
+
+    def __init__(
+        self,
+        retriever: BaseRetriever,
+        api_key: str | None = None,
+        model: str | None = None,
+        daily_cap: int = DAILY_REQUEST_CAP,
+    ) -> None:
+        self.retriever = retriever
+        self._api_key = api_key
+        self._model = model
+        self.daily_cap = daily_cap
+        self._lock = threading.Lock()
+        self._usage_date: date = datetime.now(UTC).date()
+        self._daily_requests = 0
+
+    @property
+    def daily_requests(self) -> int:
+        """Return the number of LLM requests made on the current UTC date."""
+        with self._lock:
+            self._reset_if_new_day()
+            return self._daily_requests
+
+    def _reset_if_new_day(self) -> None:
+        today = datetime.now(UTC).date()
+        if today != self._usage_date:
+            self._usage_date = today
+            self._daily_requests = 0
+
+    def _consume_daily_quota(self) -> bool:
+        with self._lock:
+            self._reset_if_new_day()
+            if self._daily_requests >= self.daily_cap:
+                return False
+            self._daily_requests += 1
+            return True
+
+    @staticmethod
+    def _format_context(chunks: Sequence[Chunk]) -> str:
+        blocks: list[str] = []
+        for idx, chunk in enumerate(chunks, start=1):
+            blocks.append(
+                f"[Source {idx}] [CHUNK_PATH: {chunk.path} | CHUNK_HEADING: {chunk.heading}]\n"
+                f"{chunk.content}"
+            )
+        return "\n\n---\n\n".join(blocks)
+
+    @staticmethod
+    def _format_llm_error(exc: Exception) -> str:
+        message = str(exc)
+        lowered = message.lower()
+        if (
+            "429" in message
+            or "resource_exhausted" in lowered
+            or "rate limit" in lowered
+            or "quota" in lowered
+        ):
+            return "Rate limit hit—wait 15 seconds and retry."
+        if (
+            "not configured" in lowered
+            or "gemini_api_key" in lowered
+            or "google_api_key" in lowered
+            or "api key" in lowered
+            or "401" in message
+            or "403" in message
+        ):
+            return (
+                "Gemini API key is missing or unauthorized. "
+                "Verify GEMINI_API_KEY (or GOOGLE_API_KEY) is configured."
+            )
+        if isinstance(exc, (ValidationError, json.JSONDecodeError)) or any(
+            token in lowered for token in ("json", "empty response", "truncated", "validation")
+        ):
+            return (
+                "Model returned an invalid or truncated JSON response. "
+                "Please retry or ask a narrower question."
+            )
+        return f"Gemini API request failed ({type(exc).__name__}). Please retry."
+
+    def _call_llm(self, system_instruction: str, user_prompt: str) -> KBResponse:
+        api_key = (
+            self._api_key
+            or os.getenv("GEMINI_API_KEY", "").strip()
+            or os.getenv("GOOGLE_API_KEY", "").strip()
+        )
+        if not api_key:
+            raise RuntimeError("GEMINI_API_KEY (or GOOGLE_API_KEY) is not configured.")
+
+        from google import genai
+        from google.genai import types
+
+        model_name = self._model or get_gemini_model()
+        client = genai.Client(api_key=api_key)
+        response = client.models.generate_content(
+            model=model_name,
+            contents=user_prompt,
+            config=types.GenerateContentConfig(
+                system_instruction=system_instruction,
+                response_mime_type="application/json",
+                response_schema=KBResponse,
+                temperature=0.0,
+                max_output_tokens=MAX_OUTPUT_TOKENS,
+            ),
+        )
+        if isinstance(response.parsed, KBResponse):
+            return response.parsed
+        if not response.text:
+            raise RuntimeError("Empty response received from Gemini model.")
+        return KBResponse.model_validate_json(response.text)
+
+    def ask(
+        self,
+        query: str,
+        pov: str = POV_OPTIONS[0],
+        allowed_scopes: set[str] | None = None,
+        top_k: int = 10,
+    ) -> KBResponse:
+        """Answer a user query grounded strictly in retrieved public documentation."""
+        ok, error_reason = validate_query(query)
+        if not ok:
+            return KBResponse(
+                answer=error_reason,
+                citations=[],
+                abstained=True,
+                reason=error_reason,
+            )
+
+        scopes = allowed_scopes if allowed_scopes is not None else {"public"}
+        retrieved = self.retriever.search(query, allowed_scopes=scopes, top_k=top_k)
+        if should_abstain_empty(retrieved):
+            return KBResponse(
+                answer=(
+                    "I could not find relevant information in the indexed Team 29 public "
+                    "documentation to answer this question."
+                ),
+                citations=[],
+                abstained=True,
+                reason="No matching chunks retrieved.",
+            )
+
+        if not self._consume_daily_quota():
+            return KBResponse(
+                answer="Daily Project KB request cap reached. Please try again tomorrow.",
+                citations=[],
+                abstained=True,
+                reason="Daily request cap exceeded.",
+            )
+
+        system_instruction = POV_PROMPTS.get(pov, POV_PROMPTS[POV_OPTIONS[0]])
+        context_block = self._format_context(retrieved)
+        user_prompt = (
+            f"Question: {query.strip()}\n\n"
+            f"Retrieved Context Chunks:\n{context_block}\n\n"
+            "Return JSON matching KBResponse. For every citation, copy the exact CHUNK_PATH "
+            "and CHUNK_HEADING strings from the [CHUNK_PATH: ... | CHUNK_HEADING: ...] tags above."
+        )
+
+        try:
+            raw_resp = self._call_llm(
+                system_instruction=system_instruction, user_prompt=user_prompt
+            )
+        except Exception as exc:
+            logger.exception("Project KB LLM call failed")
+            return KBResponse(
+                answer=self._format_llm_error(exc),
+                citations=[],
+                abstained=True,
+                reason=str(exc),
+            )
+
+        return verify_and_sanitize(raw_resp, retrieved)
