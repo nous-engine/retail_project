@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import email.message
 import hashlib
 import io
 import urllib.request
+import urllib.response
 from pathlib import Path
 
 import cv2
@@ -138,7 +140,7 @@ def test_fetch_yunet_model_rejects_non_https_urls(tmp_path: Path, bad_url: str) 
 
 
 def test_fetch_yunet_model_verifies_sha256(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """fetch_yunet_model downloads via urlopen, verifies SHA-256, and rejects mismatches."""
+    """fetch_yunet_model downloads via HTTPS opener, verifies SHA-256, and rejects mismatches."""
     payload = b"synthetic-yunet-onnx-bytes"
     expected = hashlib.sha256(payload).hexdigest()
     assert len(DEFAULT_YUNET_SHA256) == 64
@@ -150,12 +152,17 @@ def test_fetch_yunet_model_verifies_sha256(tmp_path: Path, monkeypatch: pytest.M
         def __exit__(self, *args: object) -> None:
             self.close()
 
-    def _fake_urlopen(url: str, timeout: float = 60.0) -> _FakeResp:
-        assert url.startswith("https://")
-        assert timeout > 0
-        return _FakeResp(payload)
+    class _FakeOpener:
+        def open(self, url: str, timeout: float = 60.0) -> _FakeResp:
+            assert url.startswith("https://")
+            assert timeout > 0
+            return _FakeResp(payload)
 
-    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    def _fake_build_opener(*handlers: object) -> _FakeOpener:
+        assert any(isinstance(h, urllib.request.HTTPRedirectHandler) for h in handlers)
+        return _FakeOpener()
+
+    monkeypatch.setattr(urllib.request, "build_opener", _fake_build_opener)
 
     dest = tmp_path / "models" / "yunet.onnx"
     out_path, actual = fetch_yunet_model(dest=dest, expected_sha256=expected)
@@ -170,6 +177,29 @@ def test_fetch_yunet_model_verifies_sha256(tmp_path: Path, monkeypatch: pytest.M
         fetch_yunet_model(dest=bad_dest)
     assert not bad_dest.exists()
     assert not bad_dest.with_suffix(".onnx.tmp").exists()
+
+
+def test_fetch_yunet_model_rejects_http_redirect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """fetch_yunet_model rejects redirects from https:// to non-https:// URLs."""
+
+    def _fake_https_open(
+        _self: urllib.request.HTTPSHandler, req: urllib.request.Request
+    ) -> urllib.response.addinfourl:
+        headers = email.message.Message()
+        headers["Location"] = "http://insecure.example.com/yunet.onnx"
+        resp = urllib.response.addinfourl(io.BytesIO(b""), headers, req.full_url, code=302)
+        resp.msg = "Found"
+        return resp
+
+    monkeypatch.setattr(urllib.request.HTTPSHandler, "https_open", _fake_https_open)
+
+    dest = tmp_path / "models" / "redirect_yunet.onnx"
+    with pytest.raises(ValueError, match="https://"):
+        fetch_yunet_model(dest=dest, url="https://example.com/yunet.onnx")
+    assert not dest.exists()
+    assert not dest.with_suffix(".onnx.tmp").exists()
 
 
 def test_sanitize_video_file_validates_fourcc_and_zero_frames(
@@ -208,4 +238,4 @@ def test_sanitize_video_file_validates_fourcc_and_zero_frames(
         privacy_filter.sanitize_video_file(src_video, dst_video, camera_id="cam1")
 
     assert not dst_video.exists()
-    assert list(tmp_path.glob("*.tmp*")) == []
+    assert list(tmp_path.iterdir()) == []

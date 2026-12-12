@@ -323,6 +323,10 @@ def audit_and_prepare_rpc(
     sorted_source_ids = sorted(source_categories.keys())
     src_to_canonical: dict[int, int] = {src_id: idx for idx, src_id in enumerate(sorted_source_ids)}
 
+    # Create/validate manifest & report output directories before deleting stale crop trees
+    manifests_dir.mkdir(parents=True, exist_ok=True)
+    reports_dir.mkdir(parents=True, exist_ok=True)
+
     # Clean stale crops only after Step 1 split & category validation succeeds
     if catalog_root.exists():
         shutil.rmtree(catalog_root)
@@ -330,8 +334,6 @@ def audit_and_prepare_rpc(
         shutil.rmtree(eval_crops_root)
     catalog_root.mkdir(parents=True, exist_ok=True)
     eval_crops_root.mkdir(parents=True, exist_ok=True)
-    manifests_dir.mkdir(parents=True, exist_ok=True)
-    reports_dir.mkdir(parents=True, exist_ok=True)
 
     # Step 2: Validate images & annotations per split, extracting train catalog crops ONLY for train
     counts_by_split: dict[str, dict[int, int]] = {

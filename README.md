@@ -36,7 +36,7 @@ Every PR is automatically checked by GitHub Actions CI and **CodeRabbit OSS Free
 
 #### Two-Step PR Review Flow (Save CodeRabbit Quota & Keep `PROJECT_STATE.md` Clean)
 1. **Open WIP PRs as Draft** so GitHub Actions CI runs while CodeRabbit OSS stays paused.
-2. **Run local `/review` + verification:** Run `opencode` and invoke `/review` (or reference `@.opencode/commands/review.md` in `agy`/Cline), then run `make agent-verify`.
+2. **Run local review + verification:** Run `opencode` and invoke `/review` (or ask `agy`/Cline for a read-only `git diff` review against `AGENTS.md`), then run `make agent-verify`.
 3. **Trigger one CodeRabbit review:** Mark the PR ready for review and add the `review-ready` label (configured in `.coderabbit.yaml`). Keep `PROJECT_STATE.md` single-curated by Akshat—report verified SHAs, run IDs, and metrics in the PR description instead.
 
 <details>

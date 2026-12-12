@@ -12,11 +12,13 @@ import hashlib
 import io
 import logging
 import shutil
+import tempfile
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from http.client import HTTPMessage
 from pathlib import Path
-from typing import Protocol
+from typing import IO, Protocol
 
 import cv2
 import numpy as np
@@ -134,6 +136,26 @@ def compute_sha256(file_path: Path, chunk_size: int = 1024 * 1024) -> str:
     return digest.hexdigest()
 
 
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject HTTP redirects that leave the https:// scheme."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: IO[bytes],
+        code: int,
+        msg: str,
+        headers: HTTPMessage,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        parsed = urllib.parse.urlparse(newurl)
+        if parsed.scheme.lower() != "https" or not parsed.netloc:
+            raise ValueError(
+                f"Only https:// redirect targets are permitted for fetch_yunet_model, got: {newurl!r}"
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def fetch_yunet_model(
     dest: Path,
     url: str = YUNET_DEFAULT_URL,
@@ -155,9 +177,10 @@ def fetch_yunet_model(
             )
         return dest, actual
 
+    opener = urllib.request.build_opener(_HttpsOnlyRedirectHandler())
     tmp_path = dest.with_suffix(dest.suffix + ".tmp")
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp, tmp_path.open("wb") as out_fh:
+        with opener.open(url, timeout=timeout) as resp, tmp_path.open("wb") as out_fh:
             shutil.copyfileobj(resp, out_fh)
         actual = compute_sha256(tmp_path)
         if expected_sha256 is not None and actual.lower() != expected_sha256.lower():
@@ -341,23 +364,29 @@ class FacePrivacyFilter:
             raise ValueError(f"Invalid video dimensions ({width}x{height}) for {src_path}")
 
         dst_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = dst_path.with_name(f".tmp_{dst_path.name}")
-        writer = cv2.VideoWriter(
-            str(tmp_path),
-            cv2.VideoWriter.fourcc(fourcc[0], fourcc[1], fourcc[2], fourcc[3]),
-            fps,
-            (width, height),
-        )
-        if not writer.isOpened():
-            cap.release()
-            tmp_path.unlink(missing_ok=True)
-            raise OSError(f"Unable to open VideoWriter for: {dst_path}")
+        with tempfile.NamedTemporaryFile(
+            dir=dst_path.parent,
+            prefix=f".{dst_path.stem}_",
+            suffix=dst_path.suffix or ".mp4",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
 
         frames_processed = 0
         frames_with_faces = 0
         total_faces = 0
         try:
+            writer: cv2.VideoWriter | None = None
             try:
+                writer = cv2.VideoWriter(
+                    str(tmp_path),
+                    cv2.VideoWriter.fourcc(fourcc[0], fourcc[1], fourcc[2], fourcc[3]),
+                    fps,
+                    (width, height),
+                )
+                if not writer.isOpened():
+                    raise OSError(f"Unable to open VideoWriter for: {dst_path}")
+
                 while True:
                     ok, frame = cap.read()
                     if not ok:
@@ -370,7 +399,8 @@ class FacePrivacyFilter:
                         total_faces += len(faces)
             finally:
                 cap.release()
-                writer.release()
+                if writer is not None:
+                    writer.release()
 
             if frames_processed == 0:
                 raise ValueError(f"Video contained zero readable frames: {src_path}")

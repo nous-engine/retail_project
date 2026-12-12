@@ -501,6 +501,7 @@ def audit_and_convert_sku110k(
                 )
                 out_img_path.unlink(missing_ok=True)
                 out_lbl_path.unlink(missing_ok=True)
+                (qa_dir / split / f"qa_{label_stem}.jpg").unlink(missing_ok=True)
                 continue
 
             _link_or_copy(img_path, out_img_path, use_symlink=symlink_images)

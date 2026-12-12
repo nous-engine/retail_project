@@ -11,7 +11,8 @@ reviews:
     labels:
       - "review-ready"
     ignore_title_keywords:
-      - "WIP"
+      - "[WIP]"
+      - "WIP:"
       - "DO NOT MERGE"
   path_filters:
     - "!uv.lock"

@@ -80,6 +80,7 @@ def test_push_and_pull_happy_paths_with_mocked_hf_hub(
 ) -> None:
     """Verify push_artifact and pull_artifact happy paths using offline mocked huggingface_hub."""
     monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.delenv("HF_REPO_ID", raising=False)
     captured: dict[str, object] = {}
 
     class _FakeCommitInfo:
