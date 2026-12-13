@@ -354,6 +354,10 @@ def test_engine_prompt_tags_and_specific_error_messages(caplog: pytest.LogCaptur
     retriever = FTS5Retriever.from_repo(REPO_ROOT)
     engine = ProjectKBEngine(retriever=retriever, api_key="dummy-key")
 
+    hits = retriever.search("which models are we using", allowed_scopes={"public"}, top_k=6)
+    assert hits, "Expected at least one public chunk for 'which models are we using'"
+    first_hit = hits[0]
+
     captured_prompts: list[str] = []
 
     def _fake_ok(system_instruction: str, user_prompt: str) -> KBResponse:
@@ -362,8 +366,8 @@ def test_engine_prompt_tags_and_specific_error_messages(caplog: pytest.LogCaptur
             answer="Team 29 uses qwen3.5:4b.",
             citations=[
                 Citation(
-                    path="docs/decisions/0003-edge-vram-mutex-and-unified-vlm.md",
-                    heading="Decision",
+                    path=first_hit.path,
+                    heading=first_hit.heading,
                 )
             ],
             abstained=False,
@@ -374,8 +378,10 @@ def test_engine_prompt_tags_and_specific_error_messages(caplog: pytest.LogCaptur
 
     assert ok_resp.abstained is False
     assert len(captured_prompts) == 1
-    assert "[CHUNK_PATH: " in captured_prompts[0]
-    assert " | CHUNK_HEADING: " in captured_prompts[0]
+    assert (
+        f"[CHUNK_PATH: {first_hit.path} | CHUNK_HEADING: {first_hit.heading}]"
+        in captured_prompts[0]
+    )
 
     with (
         caplog.at_level(logging.ERROR),
