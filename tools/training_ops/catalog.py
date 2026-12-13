@@ -452,7 +452,7 @@ def _build_kaggle_guide(
             '    "PYTHONUNBUFFERED": "1",\n'
             '    "HF_TOKEN": hf_token.strip(),\n'
             '    "GIT_REF": PINNED_SHA,\n'
-            '    "SKU110K_DIR": str(data_yaml.parent),\n'
+            '    "SKU110K_DIR": str(dataset_root),\n'
             "}"
         )
     else:
@@ -462,7 +462,7 @@ def _build_kaggle_guide(
             "    **os.environ,\n"
             '    "PYTHONUNBUFFERED": "1",\n'
             '    "GIT_REF": PINNED_SHA,\n'
-            '    "SKU110K_DIR": str(data_yaml.parent),\n'
+            '    "SKU110K_DIR": str(dataset_root),\n'
             "}"
         )
 
@@ -500,10 +500,21 @@ subprocess.run(
 )
 
 data_yaml = next(Path("/kaggle/input").rglob("sku110k.yaml"), None)
-assert data_yaml is not None, (
-    f"Could not find sku110k.yaml under /kaggle/input — attach '{{DATASET_SLUG}}' first."
+dataset_root = (
+    data_yaml.parent
+    if data_yaml is not None
+    else next(
+        (
+            p.parent.parent
+            for p in Path("/kaggle/input").rglob("val")
+            if p.is_dir() and p.parent.name == "images"
+        ),
+        None,
+    )
 )
-dataset_root = data_yaml.parent
+assert dataset_root is not None, (
+    f"Could not find sku110k.yaml or images/val under /kaggle/input — attach '{{DATASET_SLUG}}' first."
+)
 
 Path("/kaggle/working/sku110k.yaml").write_text(
     yaml.safe_dump(
@@ -858,7 +869,7 @@ python -m src.training.train_detector \\
   --splits-csv ~/retail_project/data/manifests/splits.csv{push_flag_suffix}
 
 cp /tmp/outputs/*.json ~/manifests/
-rm -rf /tmp/runs /tmp/kagglehub_cache"""
+rm -rf /tmp/runs/{spec.exp_id}"""
 
     raw_steps: list[dict[str, str | None]] = [
         {

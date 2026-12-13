@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -71,22 +72,32 @@ def _get_store(matrix: ExperimentMatrix) -> BoardStore:
     return store
 
 
+_SNAPSHOT_TTL_SECONDS = 60.0
+
+
 def _load_snapshot(
     matrix: ExperimentMatrix,
     store: BoardStore,
     *,
     force_refresh: bool = False,
 ) -> tuple[dict[str, RunState], BoardConfig, str]:
-    if force_refresh or "board_snapshot" not in st.session_state:
+    now = time.monotonic()
+    cached_at = st.session_state.get("board_snapshot_at")
+    is_stale = (
+        not isinstance(cached_at, (int, float)) or (now - float(cached_at)) >= _SNAPSHOT_TTL_SECONDS
+    )
+    if force_refresh or "board_snapshot" not in st.session_state or is_stale:
         exp_ids = [exp.exp_id for exp in matrix.experiments]
         head_sha, runs, config = store.load_snapshot(exp_ids)
         st.session_state.board_snapshot = (runs, config, head_sha)
+        st.session_state.board_snapshot_at = now
     snapshot: tuple[dict[str, RunState], BoardConfig, str] = st.session_state.board_snapshot
     return snapshot
 
 
 def _invalidate_snapshot() -> None:
     st.session_state.pop("board_snapshot", None)
+    st.session_state.pop("board_snapshot_at", None)
 
 
 def _format_headline_cell(state: RunState) -> str:
@@ -289,10 +300,18 @@ def _render_claim_wizard(
             "Claim Run",
             disabled=not write_unlocked
             or not is_ready
+            or selected_host not in spec.allowed_hosts
             or state.status not in {"not_started", "failed"},
             help=button_help["claim"],
             use_container_width=True,
         ):
+            if selected_host not in spec.allowed_hosts:
+                allowed = ", ".join(spec.allowed_hosts)
+                st.error(
+                    f"Host '{selected_host}' is not allowed for `{spec.exp_id}` "
+                    f"(allowed: {allowed})."
+                )
+                st.stop()
             new_state = RunState(
                 exp_id=spec.exp_id,
                 status="claimed",

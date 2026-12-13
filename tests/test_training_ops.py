@@ -1358,9 +1358,11 @@ def test_build_host_run_guide_structured_steps() -> None:
     assert len(kaggle_smoke_code_steps) == 1
     smoke_code = kaggle_smoke_code_steps[0].code or ""
     assert 'rglob("sku110k.yaml")' in smoke_code
+    assert 'rglob("val")' in smoke_code
+    assert 'p.parent.name == "images"' in smoke_code
     assert "/tmp/retail_bootstrap" in smoke_code
     assert '"PYTHONUNBUFFERED": "1"' in smoke_code
-    assert "SKU110K_DIR" in smoke_code
+    assert '"SKU110K_DIR": str(dataset_root)' in smoke_code
     assert "HF_TOKEN" not in smoke_code
     assert _SECRET_LITERAL_RE.search(smoke_code) is None
 
@@ -1371,6 +1373,9 @@ def test_build_host_run_guide_structured_steps() -> None:
     assert all("P100" not in step.instruction for step in kaggle_1280_guide.steps)
     d2_code = next(step.code for step in kaggle_1280_guide.steps if step.code)
     assert 'rglob("sku110k.yaml")' in d2_code
+    assert 'rglob("val")' in d2_code
+    assert 'p.parent.name == "images"' in d2_code
+    assert '"SKU110K_DIR": str(dataset_root)' in d2_code
     assert "/tmp/retail_bootstrap" in d2_code
     assert '"PYTHONUNBUFFERED": "1"' in d2_code
     assert "[MANIFEST]" in d2_code
@@ -1408,8 +1413,12 @@ def test_build_host_run_guide_structured_steps() -> None:
     assert "--splits-csv ~/retail_project/data/manifests/splits.csv" in block_3
     assert 'read -r -s -p "HF_TOKEN: " HF_TOKEN && echo && export HF_TOKEN' in block_3
     assert "cp /tmp/outputs/*.json ~/manifests/" in block_3
+    assert "rm -rf /tmp/runs/d3_1280" in block_3
+    assert (
+        re.search(r"rm\s+-rf\s+[^\n]*(?:/tmp/runs(?:\s|$)|/tmp/kagglehub_cache)", block_3) is None
+    )
     assert block_3.index("cp /tmp/outputs/*.json ~/manifests/") < block_3.index(
-        "rm -rf /tmp/runs /tmp/kagglehub_cache"
+        "rm -rf /tmp/runs/d3_1280"
     )
     assert _SECRET_LITERAL_RE.search(block_1 + block_2 + block_3) is None
 
