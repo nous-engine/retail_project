@@ -147,16 +147,16 @@ def parse_kb_response_json(raw_json: str) -> KBResponse:
 
 
 def validate_query(query: str) -> tuple[bool, str]:
-    """Validate query length, non-emptiness, and injection/secret patterns."""
+    """Validate raw query length, non-emptiness, and injection/secret patterns."""
     if not isinstance(query, str):
         return False, "Query must be a string."
+
+    if len(query) > MAX_QUERY_CHARS:
+        return False, f"Query exceeds maximum length of {MAX_QUERY_CHARS} characters."
 
     cleaned = query.strip()
     if not cleaned:
         return False, "Please enter a non-empty question."
-
-    if len(cleaned) > MAX_QUERY_CHARS:
-        return False, f"Query exceeds maximum length of {MAX_QUERY_CHARS} characters."
 
     for pattern, reason in _FORBIDDEN_PATTERNS:
         if pattern.search(cleaned):
@@ -328,6 +328,17 @@ def execute_cached_query(
     session_limit: int,
 ) -> tuple[KBResponse, bool, int, bool]:
     """Execute a session-cached KB query and return (response, is_cached, new_count, limit_reached)."""
+    is_valid, err_msg = validate_query(prompt)
+    if not is_valid:
+        invalid_response = KBResponse(
+            answer=err_msg,
+            citations=[],
+            abstained=True,
+            reason=err_msg,
+            follow_ups=[],
+        )
+        return invalid_response, False, session_query_count, False
+
     cache_key = normalize_cache_key(pov, prompt)
     cached_payload = cache.get(cache_key)
     if cached_payload is not None:
@@ -343,15 +354,10 @@ def execute_cached_query(
         )
         return limit_response, False, session_query_count, True
 
-    requests_before = getattr(engine, "daily_requests", None)
-    response = engine.ask(prompt, pov=pov)
-    requests_after = getattr(engine, "daily_requests", None)
-
-    if isinstance(requests_before, int) and isinstance(requests_after, int):
-        quota_consumed = requests_after > requests_before or (
-            requests_after < requests_before and requests_after > 0
-        )
+    if callable(getattr(engine, "ask_with_usage", None)):
+        response, quota_consumed = engine.ask_with_usage(prompt, pov=pov)
     else:
+        response = engine.ask(prompt, pov=pov)
         quota_consumed = consumes_session_quota(response)
 
     new_session_query_count = session_query_count + (1 if quota_consumed else 0)

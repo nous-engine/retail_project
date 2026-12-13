@@ -158,14 +158,15 @@ class ProjectKBEngine:
             raise RuntimeError("Empty response received from Gemini model.")
         return parse_kb_response_json(response.text)
 
-    def ask(
+    def ask_with_usage(
         self,
         query: str,
+        *,
         pov: str = POV_OPTIONS[0],
         allowed_scopes: set[str] | None = None,
         top_k: int = 10,
-    ) -> KBResponse:
-        """Answer a user query grounded strictly in retrieved public documentation."""
+    ) -> tuple[KBResponse, bool]:
+        """Answer a grounded query and report whether this request acquired daily quota."""
         top_k = max(1, min(top_k, 20))
         if pov not in POV_PROMPTS:
             logger.warning("Unknown Project KB PoV %r; falling back to %r.", pov, POV_OPTIONS[0])
@@ -173,32 +174,41 @@ class ProjectKBEngine:
 
         ok, error_reason = validate_query(query)
         if not ok:
-            return KBResponse(
-                answer=error_reason,
-                citations=[],
-                abstained=True,
-                reason=error_reason,
+            return (
+                KBResponse(
+                    answer=error_reason,
+                    citations=[],
+                    abstained=True,
+                    reason=error_reason,
+                ),
+                False,
             )
 
         scopes = allowed_scopes if allowed_scopes is not None else {"public"}
         retrieved = self.retriever.search(query, allowed_scopes=scopes, top_k=top_k)
         if should_abstain_empty(retrieved):
-            return KBResponse(
-                answer=(
-                    "I could not find relevant information in the indexed Team 29 public "
-                    "documentation to answer this question."
+            return (
+                KBResponse(
+                    answer=(
+                        "I could not find relevant information in the indexed Team 29 public "
+                        "documentation to answer this question."
+                    ),
+                    citations=[],
+                    abstained=True,
+                    reason="No matching chunks retrieved.",
                 ),
-                citations=[],
-                abstained=True,
-                reason="No matching chunks retrieved.",
+                False,
             )
 
         if not self._consume_daily_quota():
-            return KBResponse(
-                answer="Daily Project KB request cap reached. Please try again tomorrow.",
-                citations=[],
-                abstained=True,
-                reason="Daily request cap exceeded.",
+            return (
+                KBResponse(
+                    answer="Daily Project KB request cap reached. Please try again tomorrow.",
+                    citations=[],
+                    abstained=True,
+                    reason="Daily request cap exceeded.",
+                ),
+                False,
             )
 
         system_instruction = POV_PROMPTS[pov]
@@ -219,17 +229,20 @@ class ProjectKBEngine:
         except Exception as exc:
             logger.exception("Project KB LLM call failed")
             answer_msg, error_category = self._classify_llm_error(exc)
-            return KBResponse(
-                answer=answer_msg,
-                citations=[],
-                abstained=True,
-                reason=error_category,
-                follow_ups=[],
+            return (
+                KBResponse(
+                    answer=answer_msg,
+                    citations=[],
+                    abstained=True,
+                    reason=error_category,
+                    follow_ups=[],
+                ),
+                True,
             )
 
         verified = verify_and_sanitize(raw_resp, retrieved)
         if verified.abstained:
-            return verified
+            return verified, True
 
         cited_paths = [citation.path for citation in verified.citations]
         filtered_followups = filter_retrievable_followups(
@@ -241,4 +254,20 @@ class ProjectKBEngine:
             allowed_scopes=scopes,
             max_items=3,
         )
-        return verified.model_copy(update={"follow_ups": filtered_followups})
+        return verified.model_copy(update={"follow_ups": filtered_followups}), True
+
+    def ask(
+        self,
+        query: str,
+        pov: str = POV_OPTIONS[0],
+        allowed_scopes: set[str] | None = None,
+        top_k: int = 10,
+    ) -> KBResponse:
+        """Answer a user query grounded strictly in retrieved public documentation."""
+        response, _ = self.ask_with_usage(
+            query,
+            pov=pov,
+            allowed_scopes=allowed_scopes,
+            top_k=top_k,
+        )
+        return response
