@@ -17,6 +17,7 @@
       "data/hf_cache/**": "deny",
       "checkpoints/**": "deny",
       "results/qualitative/**": "deny",
+      "docs/local/**": "deny",
       "**/*.db": "deny",
       "**/*.sqlite*": "deny"
     },

@@ -6,6 +6,7 @@ import json
 import logging
 import re
 import sqlite3
+import subprocess
 import threading
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
@@ -22,6 +23,7 @@ logger = logging.getLogger(__name__)
 _ALLOWED_VISIBILITY = frozenset({"public", "internal"})
 
 _FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*(?:\n|$)", re.DOTALL)
+_FRONTMATTER_START_RE = re.compile(r"\A---[ \t]*(?:\r?\n|$)")
 _HEADING_RE = re.compile(r"^(#{1,3})\s+(.+?)\s*#*\s*$")
 _FENCE_RE = re.compile(r"^\s*(```|~~~)")
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
@@ -57,6 +59,7 @@ _STOPWORDS = frozenset(
         "on",
         "or",
         "our",
+        "s",
         "should",
         "taken",
         "tell",
@@ -97,6 +100,9 @@ def parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
     """Extract YAML frontmatter metadata and return (metadata, remaining_body)."""
     match = _FRONTMATTER_RE.match(text)
     if not match:
+        if _FRONTMATTER_START_RE.match(text):
+            logger.warning("Unterminated YAML frontmatter; defaulting visibility to 'internal'.")
+            return {"visibility": "internal"}, text
         return {}, text
     raw_yaml = match.group(1)
     body = text[match.end() :]
@@ -237,12 +243,39 @@ def chunk_file(repo_root: Path, file_path: Path) -> list[Chunk]:
     return split_markdown_chunks(rel_path, text)
 
 
+def _get_git_tracked_paths(root: Path) -> set[str] | None:
+    """Return POSIX relative paths tracked by git under root, or None if unavailable."""
+    if not (root / ".git").exists():
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "-z"],
+            capture_output=True,
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning("Unable to inspect git-tracked files under %s: %s", root, exc)
+        return None
+
+    tracked: set[str] = set()
+    for raw_entry in proc.stdout.split(b"\x00"):
+        if not raw_entry:
+            continue
+        try:
+            tracked.add(raw_entry.decode("utf-8"))
+        except UnicodeDecodeError as exc:
+            logger.warning("Non-UTF-8 git path under %s: %s", root, exc)
+            return None
+    return tracked
+
+
 def load_corpus_chunks(
     repo_root: Path | str,
     globs: Sequence[str] = CORPUS_GLOBS,
 ) -> tuple[list[Chunk], int]:
     """Load and chunk all matching corpus files relative to repo_root."""
     root = Path(repo_root).resolve()
+    tracked_paths = _get_git_tracked_paths(root)
     seen_paths: set[Path] = set()
     files: list[Path] = []
     for pattern in globs:
@@ -254,7 +287,18 @@ def load_corpus_chunks(
 
     all_chunks: list[Chunk] = []
     for file_path in files:
-        all_chunks.extend(chunk_file(root, file_path))
+        file_chunks = chunk_file(root, file_path)
+        if tracked_paths is not None:
+            rel_path = file_path.relative_to(root).as_posix()
+            if rel_path not in tracked_paths:
+                logger.warning(
+                    "Untracked corpus file %s; overriding visibility to 'internal'.",
+                    rel_path,
+                )
+                file_chunks = [
+                    chunk.model_copy(update={"visibility": "internal"}) for chunk in file_chunks
+                ]
+        all_chunks.extend(file_chunks)
     return all_chunks, len(files)
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import subprocess
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -29,6 +30,7 @@ from tools.project_kb.guardrails import (
 from tools.project_kb.indexer import (
     Chunk,
     FTS5Retriever,
+    load_corpus_chunks,
     sanitize_fts5_query,
     split_markdown_chunks,
 )
@@ -221,29 +223,34 @@ def test_kb_smoke_eval_set_valid_and_retrievable() -> None:
     pov_counts: dict[str, int] = {pov: 0 for pov in POV_OPTIONS}
     abstain_count = 0
 
-    for item in entries:
-        assert set(item.keys()) == {"id", "pov", "question", "expected_paths", "expect_abstain"}
-        assert item["pov"] in POV_OPTIONS
-        assert isinstance(item["question"], str) and item["question"].strip()
-        assert isinstance(item["expected_paths"], list)
-        assert isinstance(item["expect_abstain"], bool)
+    with patch.object(engine, "_call_llm", wraps=engine._call_llm) as call_llm_spy:
+        for item in entries:
+            assert set(item.keys()) == {"id", "pov", "question", "expected_paths", "expect_abstain"}
+            assert item["pov"] in POV_OPTIONS
+            assert isinstance(item["question"], str) and item["question"].strip()
+            assert isinstance(item["expected_paths"], list)
+            assert isinstance(item["expect_abstain"], bool)
 
-        ok, reason = validate_query(item["question"])
-        assert ok is True, f"Smoke question blocked unexpectedly: {item['id']} -> {reason}"
+            ok, reason = validate_query(item["question"])
+            assert ok is True, f"Smoke question blocked unexpectedly: {item['id']} -> {reason}"
 
-        if item["expect_abstain"]:
-            abstain_count += 1
-            resp = engine.ask(item["question"], pov=item["pov"])
-            assert resp.abstained is True
-            assert resp.citations == []
-        else:
-            pov_counts[item["pov"]] += 1
-            hits = retriever.search(item["question"], allowed_scopes={"public"}, top_k=6)
-            hit_paths = {chunk.path for chunk in hits}
-            assert hit_paths & set(item["expected_paths"]), (
-                f"Smoke item {item['id']} did not retrieve any of {item['expected_paths']}; "
-                f"got {sorted(hit_paths)}"
-            )
+            if item["expect_abstain"]:
+                abstain_count += 1
+                resp = engine.ask(item["question"], pov=item["pov"])
+                assert resp.abstained is True
+                assert resp.citations == []
+                assert resp.reason == "No matching chunks retrieved."
+                assert call_llm_spy.call_count == 0
+            else:
+                pov_counts[item["pov"]] += 1
+                hits = retriever.search(item["question"], allowed_scopes={"public"}, top_k=6)
+                hit_paths = {chunk.path for chunk in hits}
+                assert hit_paths & set(item["expected_paths"]), (
+                    f"Smoke item {item['id']} did not retrieve any of {item['expected_paths']}; "
+                    f"got {sorted(hit_paths)}"
+                )
+
+    assert call_llm_spy.call_count == 0
 
     assert pov_counts["Teammate / Dev"] == 5
     assert pov_counts["Mentor / Academic"] == 5
@@ -443,6 +450,9 @@ def test_model_override_github_url_and_secret_query_rules(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Verify KB_GEMINI_MODEL, GITHUB_REF_NAME, unknown PoV fallback, and secret regex boundaries."""
+    monkeypatch.delenv("KB_GEMINI_MODEL", raising=False)
+    monkeypatch.delenv("GITHUB_REF_NAME", raising=False)
+
     assert get_gemini_model() == DEFAULT_MODEL
     monkeypatch.setenv("KB_GEMINI_MODEL", "gemini-2.5-flash")
     assert get_gemini_model() == "gemini-2.5-flash"
@@ -494,3 +504,83 @@ def test_model_override_github_url_and_secret_query_rules(
             resp = engine.ask("explain the design", pov="Unknown Role", top_k=100)
         assert resp.abstained is False
         assert "Unknown Project KB PoV" in caplog.text
+
+
+def test_unterminated_frontmatter_fails_closed(caplog: pytest.LogCaptureFixture) -> None:
+    """Unterminated frontmatter fails closed to 'internal', while ordinary Markdown stays 'public'."""
+    unterminated_md = "---\nvisibility: internal\n# Draft\nsecret"
+    ordinary_md = "# Public Note\nOrdinary tracked markdown content."
+
+    with caplog.at_level(logging.WARNING), FTS5Retriever() as retriever:
+        unterminated_chunks = split_markdown_chunks("docs/draft.md", unterminated_md)
+        assert len(unterminated_chunks) > 0
+        assert all(chunk.visibility == "internal" for chunk in unterminated_chunks)
+
+        ordinary_chunks = split_markdown_chunks("docs/public_note.md", ordinary_md)
+        assert len(ordinary_chunks) > 0
+        assert all(chunk.visibility == "public" for chunk in ordinary_chunks)
+
+        retriever.add_chunks(unterminated_chunks)
+        retriever.add_chunks(ordinary_chunks)
+
+        assert retriever.search("secret", allowed_scopes={"public"}, top_k=6) == []
+        internal_hits = retriever.search("secret", allowed_scopes={"internal"}, top_k=6)
+        assert len(internal_hits) == 1
+        assert internal_hits[0].visibility == "internal"
+        assert retriever.search("Ordinary tracked markdown", allowed_scopes={"public"}, top_k=6)
+
+    assert "Unterminated YAML frontmatter" in caplog.text
+
+
+def test_untracked_working_tree_file_never_public(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Untracked files in a git working tree are forced to 'internal' visibility."""
+    tracked_file = tmp_path / "README.md"
+    tracked_file.write_text("# Tracked Doc\nPUBLIC_TRACKED_TOKEN\n", encoding="utf-8")
+
+    untracked_file = tmp_path / "docs" / "design" / "draft.md"
+    untracked_file.parent.mkdir(parents=True, exist_ok=True)
+    untracked_file.write_text("# Local Draft\nUNTRACKED_DRAFT_TOKEN\n", encoding="utf-8")
+
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "add", "README.md"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "Initial commit",
+        ],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+    )
+
+    with caplog.at_level(logging.WARNING):
+        chunks, file_count = load_corpus_chunks(tmp_path)
+
+    assert file_count == 2
+    tracked_chunks = [c for c in chunks if c.path == "README.md"]
+    untracked_chunks = [c for c in chunks if c.path == "docs/design/draft.md"]
+    assert len(tracked_chunks) == 1
+    assert tracked_chunks[0].visibility == "public"
+    assert len(untracked_chunks) == 1
+    assert untracked_chunks[0].visibility == "internal"
+    assert "Untracked corpus file docs/design/draft.md" in caplog.text
+
+    with FTS5Retriever(chunks=chunks) as retriever:
+        assert retriever.search("UNTRACKED_DRAFT_TOKEN", allowed_scopes={"public"}, top_k=6) == []
+        internal_hits = retriever.search(
+            "UNTRACKED_DRAFT_TOKEN", allowed_scopes={"internal"}, top_k=6
+        )
+        assert len(internal_hits) == 1
+        assert internal_hits[0].path == "docs/design/draft.md"
+        public_hits = retriever.search("PUBLIC_TRACKED_TOKEN", allowed_scopes={"public"}, top_k=6)
+        assert len(public_hits) == 1
+        assert public_hits[0].path == "README.md"
