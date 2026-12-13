@@ -27,12 +27,15 @@ from src.training.train_detector import (
     TrainArtifacts,
     UltralyticsBackend,
     compute_split_manifest_sha256,
+    load_dataset_split_from_yaml,
     main,
     run_training_pipeline,
     seed_everything,
 )
 
 FAKE_HF_SHA = "1234567890abcdef1234567890abcdef12345678"
+VALID_SPLIT_SHA = "0123456789abcdef" * 4
+OTHER_SPLIT_SHA = "fedcba9876543210" * 4
 
 
 class _FakeDetectorBackend:
@@ -148,7 +151,10 @@ def test_run_training_pipeline_yolo26s_dual_head_with_mocked_hf(
 ) -> None:
     """Verify dual-head YOLO26s manifests and 40-char HF Hub SHA capture."""
     data_yaml = _create_synthetic_yolo_dataset(tmp_path / "dataset")
-    cfg = load_train_config(Path("configs/d3_yolo26s.yaml"))
+    base_cfg = load_train_config(Path("configs/d3_yolo26s.yaml"))
+    cfg = base_cfg.model_copy(
+        update={"mlflow": base_cfg.mlflow.model_copy(update={"enabled": False})}
+    )
     fake_backend = _FakeDetectorBackend()
     uploaded: list[str] = []
 
@@ -182,8 +188,12 @@ def test_run_training_pipeline_yolo26s_dual_head_with_mocked_hf(
     m_auto, m_e2e = manifests
     assert m_auto.run_id == "d3_yolo26s_nms_auto"
     assert m_auto.inference_params["max_det"] == 1000
+    assert m_auto.inference_params["predict_nms_arg"] is None
+    assert m_auto.inference_params["predict_conf_floor"] == pytest.approx(0.001)
+    assert len(m_auto.inference_params["split_content_sha256"]) == 64
     assert m_e2e.run_id == "d3_yolo26s_end2end_no_nms"
     assert m_e2e.inference_params["max_det"] == 300
+    assert m_e2e.inference_params["predict_nms_arg"] is False
     assert m_e2e.inference_params["headline_iou"] is None
     assert m_auto.hf_artifact_ref == (
         f"nous-engine/retail-cv-bi-artifacts@{FAKE_HF_SHA}:weights/detection/d3_yolo26s/best.pt"
@@ -314,6 +324,50 @@ def test_negative_config_validation() -> None:
             }
         )
 
+    with pytest.raises(ValidationError, match="duplicate entries"):
+        DetectorTrainConfig.model_validate(
+            {
+                "experiment_id": "D3",
+                "run_id": "dup_nms_modes",
+                "backend": "ultralytics",
+                "model_name": "yolo26s.pt",
+                "ultralytics": {"nms_modes": ["nms_auto", "nms_auto"]},
+            }
+        )
+
+    with pytest.raises(ValidationError):
+        DetectorTrainConfig.model_validate(
+            {
+                "experiment_id": "D2",
+                "run_id": "seed_too_large",
+                "backend": "ultralytics",
+                "model_name": "yolo11s.pt",
+                "seed": 2**32,
+            }
+        )
+
+    with pytest.raises(ValidationError, match="iou_thresholds"):
+        DetectorTrainConfig.model_validate(
+            {
+                "experiment_id": "D4",
+                "run_id": "dfine_numeric_iou",
+                "backend": "dfine",
+                "model_name": "dfine_s_obj2coco",
+                "eval_sweep": {"headline_iou": None, "iou_thresholds": [0.50]},
+            }
+        )
+
+    with pytest.raises(ValidationError, match="owner/repo"):
+        DetectorTrainConfig.model_validate(
+            {
+                "experiment_id": "D2",
+                "run_id": "bad_hf_repo",
+                "backend": "ultralytics",
+                "model_name": "yolo11s.pt",
+                "hf_hub": {"repo_id": "   "},
+            }
+        )
+
 
 def test_end2end_no_nms_truncation_accounting_and_tiling_guard(
     tmp_path: Path,
@@ -352,7 +406,10 @@ def test_end2end_no_nms_truncation_accounting_and_tiling_guard(
                 for img_id in sorted(image_paths)
             ]
 
-    cfg = load_train_config(Path("configs/d3_yolo26s.yaml"))
+    base_cfg = load_train_config(Path("configs/d3_yolo26s.yaml"))
+    cfg = base_cfg.model_copy(
+        update={"mlflow": base_cfg.mlflow.model_copy(update={"enabled": False})}
+    )
     gts = [GroundTruthImage(image_id="dense_350", width=1000, height=1000, boxes=dense_boxes)]
     with caplog.at_level("WARNING"):
         m_auto, m_e2e = run_training_pipeline(
@@ -430,19 +487,32 @@ def test_mlflow_failure_resilience_and_split_sha_override(
 
     custom_csv = tmp_path / "splits.csv"
     custom_csv.write_text(
-        "dataset,split,split_sha256\nsku110k,val,deadbeef1234\n",
+        f"dataset,split,split_sha256\nsku110k,val,{VALID_SPLIT_SHA}\n",
         encoding="utf-8",
     )
     assert (
         compute_split_manifest_sha256(data_yaml, [], split="val", splits_csv_path=custom_csv)
-        == "deadbeef1234"
+        == VALID_SPLIT_SHA
     )
     missing_csv = tmp_path / "missing_splits.csv"
     fallback_sha = compute_split_manifest_sha256(
         data_yaml, [], split="val", splits_csv_path=missing_csv
     )
     assert len(fallback_sha) == 64
-    assert fallback_sha != "deadbeef1234"
+    assert fallback_sha != VALID_SPLIT_SHA
+
+    disabled_mlflow_cfg = cfg.model_copy(
+        update={"mlflow": cfg.mlflow.model_copy(update={"enabled": False})}
+    )
+    with pytest.raises(ValueError, match="--require-mlflow"):
+        run_training_pipeline(
+            disabled_mlflow_cfg,
+            data_yaml=data_yaml,
+            output_dir=tmp_path / "runs_disabled_mlflow",
+            manifest_out=tmp_path / "out" / "d2_disabled_mlflow.json",
+            require_mlflow=True,
+            backend=_FakeDetectorBackend(),
+        )
 
 
 def test_ultralytics_train_omits_fuse_and_failed_eval_skips_hf_push(
@@ -516,7 +586,8 @@ def test_split_sha_validates_image_count_and_hashes_box_coords(
     data_yaml = _create_synthetic_yolo_dataset(tmp_path / "dataset")
     csv_path = tmp_path / "splits.csv"
     csv_path.write_text(
-        "dataset,split,image_count,split_sha256\nsku110k,val,2,officialsha256\n",
+        f"dataset,split,image_count,valid_box_count,split_sha256\n"
+        f"sku110k,val,2,2,{OTHER_SPLIT_SHA}\n",
         encoding="utf-8",
     )
 
@@ -533,10 +604,10 @@ def test_split_sha_validates_image_count_and_hashes_box_coords(
         boxes=[BoxXYXY(x1=40.0, y1=40.0, x2=60.0, y2=60.0)],
     )
 
-    # Exact count match returns official split_sha256
+    # Exact image_count and valid_box_count match returns official split_sha256
     assert (
         compute_split_manifest_sha256(data_yaml, [gt1, gt2], split="val", splits_csv_path=csv_path)
-        == "officialsha256"
+        == OTHER_SPLIT_SHA
     )
 
     # Subset count mismatch logs warning and falls back to content hash
@@ -545,9 +616,19 @@ def test_split_sha_validates_image_count_and_hashes_box_coords(
         subset_sha = compute_split_manifest_sha256(
             data_yaml, [gt1], split="val", splits_csv_path=csv_path
         )
-    assert subset_sha != "officialsha256"
+    assert subset_sha != OTHER_SPLIT_SHA
     assert len(subset_sha) == 64
     assert "falling back to content SHA-256" in caplog.text
+
+    # Same image_count (2) but mismatched valid_box_count (1 != 2) triggers fallback
+    gt2_empty = GroundTruthImage(image_id="img_2", width=100, height=100, boxes=[])
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        box_mismatch_sha = compute_split_manifest_sha256(
+            data_yaml, [gt1, gt2_empty], split="val", splits_csv_path=csv_path
+        )
+    assert box_mismatch_sha != OTHER_SPLIT_SHA
+    assert "valid_box_count=1 vs 2" in caplog.text
 
     # Editing a single box coordinate changes the fallback SHA-256
     gt1_edited = GroundTruthImage(
@@ -562,11 +643,10 @@ def test_split_sha_validates_image_count_and_hashes_box_coords(
     assert edited_sha != subset_sha
 
 
-def test_seed_everything_reproducibility_and_dfine_predict_offline(
+def test_seed_everything_reproducibility_and_dfine_fail_closed(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """seed_everything yields deterministic RNG streams; DFineBackend.predict loads 6-field YOLO."""
+    """seed_everything yields deterministic RNG streams; DFineBackend fails closed until #18."""
     seed_everything(123)
     py_draw_a = [random.random() for _ in range(4)]
     np_draw_a = np.random.rand(4).tolist()
@@ -578,8 +658,11 @@ def test_seed_everything_reproducibility_and_dfine_predict_offline(
     assert np_draw_a == np_draw_b
 
     repo_dir = tmp_path / "dfine_repo"
+    train_script = repo_dir / "tools" / "train.py"
     infer_script = repo_dir / "tools" / "inference" / "torch_inf.py"
+    train_script.parent.mkdir(parents=True, exist_ok=True)
     infer_script.parent.mkdir(parents=True, exist_ok=True)
+    train_script.write_text("# stub\n", encoding="utf-8")
     infer_script.write_text("# stub\n", encoding="utf-8")
     cfg_file = repo_dir / "configs" / "dfine.yml"
     cfg_file.parent.mkdir(parents=True, exist_ok=True)
@@ -587,20 +670,6 @@ def test_seed_everything_reproducibility_and_dfine_predict_offline(
 
     img_path = tmp_path / "shelf_dfine.jpg"
     Image.new("RGB", (200, 100), color=(255, 255, 255)).save(img_path)
-
-    def _fake_subprocess_run(
-        cmd: list[str],
-        cwd: Path,
-        check: bool,
-    ) -> subprocess.CompletedProcess[str]:
-        assert cwd == repo_dir
-        assert check is True
-        out_idx = cmd.index("--output-dir") + 1
-        pred_dir = Path(cmd[out_idx])
-        (pred_dir / "shelf_dfine.txt").write_text("0 0.5 0.5 0.2 0.4 0.87\n", encoding="utf-8")
-        return subprocess.CompletedProcess(args=cmd, returncode=0)
-
-    monkeypatch.setattr("src.training.train_detector.subprocess.run", _fake_subprocess_run)
 
     base_cfg = load_train_config(Path("configs/d4_dfine_s.yaml"))
     dfine_cfg = base_cfg.model_copy(
@@ -615,14 +684,94 @@ def test_seed_everything_reproducibility_and_dfine_predict_offline(
     ckpt = run_dir / "best_stg2.pth"
     ckpt.write_bytes(b"fake-dfine")
 
-    preds = DFineBackend().predict(
-        dfine_cfg,
-        TrainArtifacts(checkpoint_path=ckpt, output_dir=run_dir),
-        {"shelf_dfine": img_path},
+    with pytest.raises(NotImplementedError, match="CP2-2"):
+        DFineBackend().train(dfine_cfg, tmp_path / "unused.yaml", tmp_path / "dfine_out")
+
+    with pytest.raises(NotImplementedError, match="CP2-2"):
+        DFineBackend().predict(
+            dfine_cfg,
+            TrainArtifacts(checkpoint_path=ckpt, output_dir=run_dir),
+            {"shelf_dfine": img_path},
+        )
+    assert any(p.is_dir() and p.name.startswith("predictions_") for p in run_dir.iterdir())
+
+
+def test_relative_data_yaml_duplicate_stems_max_det_1500_and_ultralytics_guards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify relative data_yaml, duplicate stem rejection, max_det=1500, and YOLO26 version guard."""
+    # Relative data_yaml without `path:` resolves relative to yaml_path.parent exactly once
+    rel_root = tmp_path / "rel_ds"
+    (rel_root / "images" / "val").mkdir(parents=True)
+    (rel_root / "labels" / "val").mkdir(parents=True)
+    Image.new("RGB", (100, 100)).save(rel_root / "images" / "val" / "shelf_001.jpg")
+    (rel_root / "labels" / "val" / "shelf_001.txt").write_text("0 0.5 0.5 0.2 0.4\n")
+    (rel_root / "sku110k.yaml").write_text("val: images/val\nnc: 1\n", encoding="utf-8")
+
+    with monkeypatch.context() as m:
+        m.chdir(tmp_path)
+        gts, image_paths = load_dataset_split_from_yaml(Path("rel_ds/sku110k.yaml"), "val")
+        assert len(gts) == 1
+        assert set(image_paths) == {"shelf_001"}
+
+        # Duplicate image stems (shelf_001.jpg + shelf_001.png) raise ValueError
+        Image.new("RGB", (100, 100)).save(rel_root / "images" / "val" / "shelf_001.png")
+        with pytest.raises(ValueError, match="Duplicate image stem"):
+            load_dataset_split_from_yaml(Path("rel_ds/sku110k.yaml"), "val")
+
+    # max_det=1500 sets max_det_comparable_to_1000=False
+    base_d2 = load_train_config(Path("configs/d2_yolo11s.yaml"))
+    cfg_1500 = base_d2.model_copy(
+        update={
+            "ultralytics": base_d2.ultralytics.model_copy(update={"max_det": 1500}),
+            "eval_sweep": base_d2.eval_sweep.model_copy(update={"max_det": 1500}),
+            "mlflow": base_d2.mlflow.model_copy(update={"enabled": False}),
+        }
     )
-    assert len(preds) == 1
-    assert preds[0].image_id == "shelf_dfine"
-    assert len(preds[0].boxes) == 1
-    assert preds[0].boxes[0].score == pytest.approx(0.87)
-    assert preds[0].boxes[0].x1 == pytest.approx(80.0)
-    assert preds[0].boxes[0].y1 == pytest.approx(30.0)
+    manifests_1500 = run_training_pipeline(
+        cfg_1500,
+        data_yaml=rel_root / "sku110k.yaml",
+        output_dir=tmp_path / "runs_1500",
+        manifest_out=tmp_path / "out" / "d2_1500.json",
+        backend=_FakeDetectorBackend(),
+        ground_truths=gts,
+    )
+    assert manifests_1500[0].inference_params["max_det"] == 1500
+    assert manifests_1500[0].inference_params["max_det_comparable_to_1000"] is False
+
+    # Ultralytics version check rejects 8.4.8 and accepts 8.4.225 for end2end_no_nms
+    with pytest.raises(RuntimeError, match="8.4.225"):
+        UltralyticsBackend._check_ultralytics_version_for_dual_head("8.4.8")
+    UltralyticsBackend._check_ultralytics_version_for_dual_head("8.4.225")
+
+    # Bounded chunking in UltralyticsBackend.predict
+    predict_calls: list[list[str]] = []
+
+    class _ChunkFakeYOLO:
+        def __init__(self, ckpt_path: str) -> None:
+            del ckpt_path
+
+        def predict(
+            self, source: list[str], stream: bool = False, **kwargs: object
+        ) -> list[object]:
+            assert stream is True
+            del kwargs
+            predict_calls.append(list(source))
+            return [SimpleNamespace(boxes=None) for _ in source]
+
+    monkeypatch.setitem(
+        sys.modules,
+        "ultralytics",
+        SimpleNamespace(YOLO=_ChunkFakeYOLO, __version__="8.4.225"),
+    )
+    d3_cfg = load_train_config(Path("configs/d3_yolo26s.yaml")).model_copy(update={"batch": 2})
+    many_images = {f"img_{idx:02d}": Path(f"img_{idx:02d}.jpg") for idx in range(5)}
+    preds = UltralyticsBackend().predict(
+        d3_cfg,
+        TrainArtifacts(checkpoint_path=tmp_path / "best.pt", output_dir=tmp_path),
+        many_images,
+        nms_mode="end2end_no_nms",
+    )
+    assert len(preds) == 5
+    assert [len(call) for call in predict_calls] == [2, 2, 1]

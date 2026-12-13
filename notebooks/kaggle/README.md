@@ -9,6 +9,13 @@ Team 29 follows [ADR-0004](../../docs/decisions/0004-hybrid-kaggle-to-python-and
 5. **Private HF Hub Artifact Pinning:** Push trained weights and manifests to `nous-engine/retail-cv-bi-artifacts` via `src/data/hf_registry.py` and pin every result by its 40-char HF commit SHA.
 6. **Quota & Account Hygiene:** Use 1 Kaggle account per teammate (`>= 30 hrs/week` P100/T4 quota per account) and record every completed run in the index below.
 
+## Kaggle Dataset Mount Prerequisites
+
+- **Prepare & attach public `SKU-110K` YOLO dataset:** Generate the 1-class (`product = 0`) YOLO directory layout (`images/{train,val}`, `labels/{train,val}`) using `src/data/audit_sku110k.py` (`make audit-sku110k`), upload it as a Kaggle dataset, and attach it to your notebook/script run.
+- **Override `SKU110K_DIR` when mount paths differ:** Launchers default to `/kaggle/input/sku110k`. If Kaggle mounts your dataset under a custom slug (e.g. `/kaggle/input/my-sku110k-yolo`), set `SKU110K_DIR` in the kernel environment before launching.
+- **Why `dataset_sources` is `[]` in `kernel-metadata.json`:** `notebooks/kaggle/d2_sku110k/kernel-metadata.json` ships with `"dataset_sources": []` until CP2-2 uploads and pins the processed shared `SKU-110K` Kaggle dataset slug.
+- **Single-pass `iou=0.90` NMS sweep approximation:** `UltralyticsBackend` runs one prediction pass with `iou=0.90` and `predict_conf_floor=0.001` (`max_det=1000`), then evaluates stricter `(conf, iou)` operating points downstream in `src/evaluation/detection_eval.py`. Per-IoU backend re-inference is deferred to `#18`.
+
 ## Central Experiment Index
 
 | Exp ID | Model | Config | Kaggle Viewer URL | Git SHA | HF Hub Weight SHA | Headline mAP@50 & Count MAE | Manifest |

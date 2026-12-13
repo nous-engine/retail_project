@@ -452,3 +452,56 @@ def test_goldman_sweep_24_point_timing_sanity() -> None:
         max_det=1000,
     )
     assert len(sweep.points) == 24
+
+
+def test_yolo_loaders_reject_nan_before_clamping_and_preserve_dotted_stems(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Reject or skip NaN YOLO coords before clamping; preserve dotted stems and reject collisions."""
+    labels_dir = tmp_path / "labels"
+    preds_dir = tmp_path / "preds"
+    labels_dir.mkdir()
+    preds_dir.mkdir()
+
+    # Dotted image ID (shelf.v1.jpg -> stem shelf.v1) loads cleanly for both labels & predictions
+    dotted_sizes = {"shelf.v1.jpg": (100, 100)}
+    (labels_dir / "shelf.v1.txt").write_text("0 0.5 0.5 0.2 0.4\n", encoding="utf-8")
+    (preds_dir / "shelf.v1.txt").write_text("0 0.5 0.5 0.2 0.4 0.90\n", encoding="utf-8")
+
+    dotted_gts = load_yolo_labels_dir(labels_dir, dotted_sizes)
+    dotted_preds = load_yolo_predictions_dir(preds_dir, dotted_sizes)
+    assert dotted_gts[0].image_id == "shelf.v1.jpg"
+    assert len(dotted_gts[0].boxes) == 1
+    assert dotted_preds[0].image_id == "shelf.v1.jpg"
+    assert len(dotted_preds[0].boxes) == 1
+
+    # Duplicate stems (a/shelf.jpg + b/shelf.jpg -> stem 'shelf') raise ValueError in both loaders
+    dup_sizes = {"a/shelf.jpg": (100, 100), "b/shelf.jpg": (100, 100)}
+    with pytest.raises(ValueError, match="Duplicate YOLO .txt stem"):
+        load_yolo_labels_dir(labels_dir, dup_sizes)
+    with pytest.raises(ValueError, match="Duplicate YOLO .txt stem"):
+        load_yolo_predictions_dir(preds_dir, dup_sizes)
+
+    # NaN coordinates must not silently clamp into valid (0, 0, W, H) boxes
+    (labels_dir / "shelf.v1.txt").write_text(
+        "0 nan 0.5 0.2 0.4\n0 0.5 0.5 0.2 0.4\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="non-finite"):
+        load_yolo_labels_dir(labels_dir, dotted_sizes)
+
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        gts_skipped = load_yolo_labels_dir(labels_dir, dotted_sizes, skip_degenerate=True)
+    assert len(gts_skipped[0].boxes) == 1
+    assert "skipping degenerate box" in caplog.text
+
+    (preds_dir / "shelf.v1.txt").write_text(
+        "0 0.5 0.5 nan 0.4 0.85\n0 0.5 0.5 0.2 0.4 0.90\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="non-finite"):
+        load_yolo_predictions_dir(preds_dir, dotted_sizes)
+
+    preds_skipped = load_yolo_predictions_dir(preds_dir, dotted_sizes, skip_degenerate=True)
+    assert len(preds_skipped[0].boxes) == 1
+    assert preds_skipped[0].boxes[0].score == pytest.approx(0.90)

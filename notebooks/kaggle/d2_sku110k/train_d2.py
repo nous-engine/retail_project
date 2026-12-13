@@ -50,7 +50,7 @@ def _clone_repo(git_ref: str) -> None:
 
 def _install_runtime_deps() -> None:
     deps = [
-        "ultralytics>=8.4.8",
+        "ultralytics>=8.4.225",
         "mlflow>=3.17.0",
         "huggingface_hub",
         "pydantic",

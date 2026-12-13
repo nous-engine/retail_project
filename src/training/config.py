@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Literal
 
@@ -38,13 +39,15 @@ class UltralyticsParams(BaseModel):
     workers: int = Field(default=4, ge=0)
     amp: bool = True
     device: str = "0"
-    predict_conf_floor: float = Field(default=0.05, gt=0.0, lt=1.0)
+    predict_conf_floor: float = Field(default=0.001, gt=0.0, lt=1.0)
 
     @field_validator("nms_modes")
     @classmethod
     def _validate_non_empty_nms_modes(cls, value: list[NmsMode]) -> list[NmsMode]:
         if not value:
             raise ValueError("ultralytics.nms_modes must contain at least one mode")
+        if len(set(value)) != len(value):
+            raise ValueError(f"ultralytics.nms_modes must not contain duplicate entries: {value}")
         return value
 
 
@@ -138,6 +141,16 @@ class HfHubConfig(BaseModel):
     push_weights: bool = True
     push_manifest: bool = True
 
+    @field_validator("repo_id")
+    @classmethod
+    def _validate_repo_id(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not re.fullmatch(r"[^/\s]+/[^/\s]+", cleaned):
+            raise ValueError(
+                f"hf_hub.repo_id must be a non-empty 'owner/repo' string, got {value!r}"
+            )
+        return cleaned
+
 
 class DetectorTrainConfig(BaseModel):
     """Top-level configuration schema for CP2 detection training & evaluation."""
@@ -150,7 +163,7 @@ class DetectorTrainConfig(BaseModel):
     model_name: str = Field(min_length=1)
     dataset_name: Literal["sku110k"] = "sku110k"
     split: Literal["train", "val", "test"] = "val"
-    seed: int = Field(default=42, ge=0)
+    seed: int = Field(default=42, ge=0, le=2**32 - 1)
     imgsz: int = Field(default=1280, ge=128)
     epochs: int = Field(default=80, ge=1)
     batch: int = Field(default=8, ge=1)
@@ -163,8 +176,16 @@ class DetectorTrainConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_backend_alignment(self) -> DetectorTrainConfig:
-        if self.backend == "dfine" and self.eval_sweep.headline_iou is not None:
-            raise ValueError("dfine backend expects eval_sweep.headline_iou to be null (no NMS)")
+        if self.backend == "dfine":
+            if self.eval_sweep.headline_iou is not None:
+                raise ValueError(
+                    "dfine backend expects eval_sweep.headline_iou to be null (no NMS)"
+                )
+            if self.eval_sweep.iou_thresholds != [None]:
+                raise ValueError(
+                    "dfine backend expects eval_sweep.iou_thresholds to be [null] (no NMS), "
+                    f"got {self.eval_sweep.iou_thresholds!r}"
+                )
         if (
             self.backend == "ultralytics"
             and min(self.eval_sweep.conf_thresholds) < self.ultralytics.predict_conf_floor

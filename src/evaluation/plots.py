@@ -175,7 +175,11 @@ def plot_detection_grid(
     conf_threshold: float = 0.25,
     output_path: Path | None = None,
 ) -> Figure:
-    """Plot a grid of shelf images with green GT boxes and orange predicted boxes."""
+    """Plot a grid of shelf images with green GT boxes and orange predicted boxes.
+
+    Callers must pass public benchmarks (`SKU-110K`/`RPC`) or Stage-0 `YuNet`-sanitized
+    frames only (never raw live-store or Hyderabad `I2` media).
+    """
     if max_cols < 1:
         raise ValueError(f"max_cols must be >= 1, got {max_cols}")
 

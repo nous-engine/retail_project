@@ -557,23 +557,22 @@ def _evaluate_at_conf(
     ] = []
 
     for img in prepared_images:
-        keep_mask = img.post_nms_scores >= conf_threshold
-        pred_count = int(np.sum(keep_mask))
+        n_keep = int(np.sum(img.post_nms_scores >= conf_threshold))
         count_records.append(
             PerImageCountRecord(
                 image_id=img.image_id,
                 gt_count=img.gt_count,
-                pred_count=pred_count,
-                residual=pred_count - img.gt_count,
+                pred_count=n_keep,
+                residual=n_keep - img.gt_count,
                 stratum=img.stratum,
             )
         )
         op_image_eval_data.append(
             (
                 img.gt_areas,
-                img.post_nms_scores[keep_mask],
-                img.post_nms_areas[keep_mask],
-                img.post_nms_iou_mat[keep_mask],
+                img.post_nms_scores[:n_keep],
+                img.post_nms_areas[:n_keep],
+                img.post_nms_iou_mat[:n_keep],
             )
         )
 
@@ -744,6 +743,20 @@ def write_eval_manifest(manifest: EvalManifest, output_path: Path) -> Path:
     return output_path
 
 
+_IMAGE_SUFFIXES: frozenset[str] = frozenset(
+    {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
+)
+
+
+def _strip_image_suffix(image_id: str) -> str:
+    """Strip directory prefix and a known image extension while preserving dotted stems."""
+    name = Path(image_id).name
+    suffix = Path(name).suffix
+    if suffix.lower() in _IMAGE_SUFFIXES:
+        return name[: -len(suffix)]
+    return name
+
+
 def _yolo_norm_to_xyxy(
     xc: float,
     yc: float,
@@ -752,6 +765,10 @@ def _yolo_norm_to_xyxy(
     width: int,
     height: int,
 ) -> tuple[float, float, float, float]:
+    if not all(math.isfinite(v) for v in (xc, yc, w, h)):
+        raise ValueError(f"non-finite YOLO box coordinates: {(xc, yc, w, h)}")
+    if not (w > 0.0 and h > 0.0):
+        raise ValueError(f"YOLO box width and height must be > 0, got w={w}, h={h}")
     x1 = max(0.0, (xc - w / 2.0) * float(width))
     y1 = max(0.0, (yc - h / 2.0) * float(height))
     x2 = min(float(width), (xc + w / 2.0) * float(width))
@@ -771,11 +788,23 @@ def _index_txt_files_by_stem(directory: Path) -> dict[str, Path]:
 def _resolve_image_key_map(
     image_sizes: Mapping[str, tuple[int, int]],
     txt_by_stem: Mapping[str, Path],
-) -> None:
-    known_stems = {Path(img_id).stem for img_id in image_sizes}
-    unknown = sorted(set(txt_by_stem) - known_stems)
+) -> dict[str, str]:
+    stem_by_id: dict[str, str] = {}
+    id_by_stem: dict[str, str] = {}
+    for img_id in sorted(image_sizes):
+        stem = _strip_image_suffix(img_id)
+        if stem in id_by_stem:
+            raise ValueError(
+                f"Duplicate YOLO .txt stem {stem!r} mapped from distinct image_sizes keys: "
+                f"{id_by_stem[stem]!r} and {img_id!r}"
+            )
+        id_by_stem[stem] = img_id
+        stem_by_id[img_id] = stem
+
+    unknown = sorted(set(txt_by_stem) - set(id_by_stem))
     if unknown:
         raise ValueError(f"YOLO .txt files missing from image_sizes mapping: {unknown[:5]}")
+    return stem_by_id
 
 
 def _parse_yolo_class_id(raw: str) -> int:
@@ -834,9 +863,11 @@ def load_yolo_labels_dir(
 ) -> list[GroundTruthImage]:
     """Load 1-class YOLO ground-truth .txt files using image_sizes (width, height)."""
     txt_by_stem = _index_txt_files_by_stem(labels_dir)
-    _resolve_image_key_map(image_sizes, txt_by_stem)
+    stem_by_id = _resolve_image_key_map(image_sizes, txt_by_stem)
 
-    missing_ids = [img_id for img_id in sorted(image_sizes) if Path(img_id).stem not in txt_by_stem]
+    missing_ids = [
+        img_id for img_id in sorted(image_sizes) if stem_by_id[img_id] not in txt_by_stem
+    ]
     if missing_ids:
         if not allow_missing_labels:
             raise FileNotFoundError(
@@ -852,7 +883,7 @@ def load_yolo_labels_dir(
     images: list[GroundTruthImage] = []
     for image_id in sorted(image_sizes):
         width, height = image_sizes[image_id]
-        stem = Path(image_id).stem
+        stem = stem_by_id[image_id]
         txt_path = txt_by_stem.get(stem)
         boxes: list[BoxXYXY] = []
         if txt_path is not None:
@@ -905,12 +936,12 @@ def load_yolo_predictions_dir(
 ) -> list[ImagePrediction]:
     """Load 1-class YOLO prediction .txt files (requiring 6 fields unless allow_missing_score)."""
     txt_by_stem = _index_txt_files_by_stem(predictions_dir)
-    _resolve_image_key_map(image_sizes, txt_by_stem)
+    stem_by_id = _resolve_image_key_map(image_sizes, txt_by_stem)
 
     predictions: list[ImagePrediction] = []
     for image_id in sorted(image_sizes):
         width, height = image_sizes[image_id]
-        stem = Path(image_id).stem
+        stem = stem_by_id[image_id]
         txt_path = txt_by_stem.get(stem)
         boxes: list[PredictedBox] = []
         if txt_path is not None:
