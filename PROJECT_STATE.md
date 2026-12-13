@@ -3,8 +3,9 @@
 * **Capstone:** IIIT-Hyderabad & TalentSprint AIML Batch 27 (PGCP) Capstone Project 3 — *Intelligent Retail Product Detection and Inventory Management System using Computer Vision and LLM-Based Business Intelligence*
 * **Team:** Team 29 / Zoom Team 7 (`Akshat Saha`, `Jyotiman Lahkar`, `Meher Karthik Chaganti`, `Rajesh Battala` — modular workstreams/interface contracts; solo-first modular codebase in canonical `retail_project/` layout)
 * **Governance:** Project Mentor: `Pratyusha Mitra` | Project Supervisor: `Prof. Anoop M Namboodiri`
-* **Canonical Proposal:** `Team29_RetailCV_Capstone_Project_Proposal_v8.docx` (Submitted `29 Nov 2026`)
+* **Canonical Proposal:** `Team29_RetailCV_Capstone_Project_Proposal_v8.docx` (Submitted `29 Nov 2026`, tagged release `v0.1-proposal`)
 * **Canonical GitHub Repo:** `https://github.com/nous-engine/retail_project` (Public — **code, configs, synthetic tests, manifests & ADRs ONLY**)
+* **Live Project Knowledge Base:** [https://nous-engine-retail-kb.streamlit.app/](https://nous-engine-retail-kb.streamlit.app/) (Teammate / Mentor / Stakeholder PoV toggles, clickable GitHub citations, auto-sync from `main`)
 * **Private Artifact Registry:** `https://huggingface.co/nous-engine/retail-cv-bi-artifacts` (Private HF Hub, 404 in incognito; `make hf-push` / `make hf-pull`)
 * **Kaggle Visual Demo Notebook:** `https://www.kaggle.com/code/akshatsaha/team29-cp1-visual-demo`
 * **Developer Workflow & Coding Stack:** Pure GitHub Native (`CP1`–`CP4` Milestones + Labels + YAML Issue/PR Forms; `PROJECT_STATE.md` single-curated by Akshat). Cross-platform `$0` stack: **OpenCode v2 (`@opencode/cli`)** open-source team default (`opencode.json`), **Cline** optional VS Code GUI path, **Antigravity CLI (`agy`)** + browser **Gemini 4 Neon** + OpenCode v2 backup, plus shared **Context7 MCP**, `make agent-verify`, and **CodeRabbit OSS Free** (`.coderabbit.yaml`, `profile: chill`).
@@ -23,9 +24,9 @@
 | `#5` R1 RPC Audit | PR `#12` (`7d9fb31`) | Official COCO RPC audit (`0..199` `data/manifests/catalog.csv` + imbalance weights); 29 MB `rpc_eval_manifest.csv` offloaded to `nous-engine/retail-cv-bi-artifacts@570c1032571ba434889297a1a0fb373d2691379b:manifests/rpc_eval_manifest.csv`. |
 | Visual Demo & Async Mentor Submission | `6 Dec 2026` | Committed `team29-cp1-visual-demo` (`val_249.jpg`: 90 → 101 @ 0.25; `val_474.jpg`: 180 → 179, -1 error) + `Team29_CP1_Demo.pdf` emailed to Mentor Pratyusha Mitra. |
 
-## Active CP2 Action Queue (`12 Dec 2026` → `Sat, 2 Jan 2027`)
+## Active CP2 Action Queue (`12 Dec 2026` → `Sat, 2 Jan 2027` — Seeded Issues `#17`–`#21`)
 
-* [x] **CP2 Kickoff — Coding Harness & Repo Hygiene:** Cross-platform `opencode.json` + `.coderabbit.yaml` + `make agent-verify` + `make hf-push`/`hf-pull` + portable `README.md` + HF Hub offload of `rpc_eval_manifest.csv` + root-JSON support in `src/data/audit_rpc.py`.
-* [ ] **Weeks 2–4 Kaggle Batch Training (`D2–D4` & `R2–R6`):** Full 8.2K SKU-110K (`YOLO11s`, `YOLO26s`, `D-FINE-S`, `max_det=1000`, `src/evaluation/detection_eval.py`) and full RPC (`ResNet-50`, `CLIP`, `DINOv2`, `SigLIP 2`, CPU FAISS + `OSCR`/`ECE`/`AURC` + `I1` decomposition).
-* [ ] **Indian Store `I2` Data Collection (Hyderabad):** 15–25 SKUs, 20–30 cluttered photos, 2–3 pan videos, 5–10 unknown brands (session-split, 2-reviewer CVAT QA).
-* [ ] **CP2 Backend Hardening (`src/inventory/` & `src/inference/`):** Alembic migrations, Postgres `SELECT ... FOR UPDATE`, `IntegrityError` guards, `UNIQUE(observation_id, product_id, alert_type)`, `SUM(visible_count)`, `Numeric(10, 2)`, FK/timestamp indexes, dual-dialect `postgres:16-alpine` (`bi_readonly`) CI, async `/health/gpu` wrapper.
+* [x] **CP2 Kickoff — Coding Harness & Repo Hygiene (PR `#15`, PR `#16`):** Cross-platform `opencode.json` + `.coderabbit.yaml` (`review-ready` gate) + `.opencode/commands/review.md` (`/review`) + Unicode-safe `git ls-files -z` boundary guard + `make agent-verify` + `make hf-push`/`hf-pull` + `39/39` pytest passing.
+* [x] **Project Knowledge Base & ADRs (PR `#22`):** `tools/project_kb/` (`Streamlit` live at [https://nous-engine-retail-kb.streamlit.app/](https://nous-engine-retail-kb.streamlit.app/)) + 7 curated ADRs (`0000`–`0006`) + `mypy src tools/project_kb` (`0` errors) + `56/56` pytest passing.
+* [ ] **`#17` (`CP2-1`) Kaggle-to-Python Eval Harness & Detection Pipeline (In Progress):** `src/evaluation/detection_eval.py`, `src/evaluation/plots.py`, `src/training/config.py`, `src/training/train_detector.py`, `configs/d2_yolo11s.yaml` / `d3_yolo26s.yaml` / `d4_dfine_s.yaml`, and thin Kaggle launchers (`notebooks/kaggle/`).
+* [ ] **`#18`–`#21` Weeks 2–4 CP2 Deliverables:** Full 8.2K SKU-110K (`D2–D4`) & full RPC (`R2–R6`, `OSCR`/`ECE`/`AURC` + `I1` decomposition) training, Hyderabad Indian Store `I2` collection (session-split, 2-reviewer CVAT QA), and CP2 backend/DB hardening (`Alembic`, `Postgres 16` dual-dialect `bi_readonly` CI, async `/health/gpu`).

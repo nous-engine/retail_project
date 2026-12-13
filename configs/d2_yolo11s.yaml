@@ -1,0 +1,52 @@
+# Experiment D2: YOLO11s full SKU-110K (1-class product=0) baseline detector
+experiment_id: D2
+run_id: d2_yolo11s
+backend: ultralytics
+model_name: yolo11s.pt
+dataset_name: sku110k
+split: val
+seed: 42
+imgsz: 1280
+epochs: 80
+batch: 8
+
+ultralytics:
+  max_det: 1000
+  save_unfused: true
+  nms_modes:
+    - nms_auto
+  optimizer: AdamW
+  lr0: 0.001
+  lrf: 0.01
+  weight_decay: 0.0005
+  warmup_epochs: 3.0
+  mosaic: 1.0
+  close_mosaic: 10
+  patience: 20
+  workers: 4
+  amp: true
+  device: "0"
+  predict_conf_floor: 0.001
+
+eval_sweep:
+  conf_thresholds: [0.15, 0.20, 0.25, 0.30, 0.35, 0.45]
+  iou_thresholds: [0.45, 0.55, 0.65, 0.70]
+  max_det: 1000
+  headline_conf: 0.25
+  headline_iou: 0.70
+
+tiling:
+  enabled: false
+  tile_size: 640
+  overlap_ratio: 0.2
+  nms_iou_threshold: 0.5
+
+mlflow:
+  enabled: true
+  experiment_name: team29-sku110k-detection
+
+hf_hub:
+  repo_id: nous-engine/retail-cv-bi-artifacts
+  remote_dir: weights/detection
+  push_weights: true
+  push_manifest: true

@@ -1,0 +1,44 @@
+# Experiment D4: D-FINE-S commercial-friendly ablation detector on SKU-110K
+experiment_id: D4
+run_id: d4_dfine_s
+backend: dfine
+model_name: dfine_s_obj2coco
+dataset_name: sku110k
+split: val
+seed: 42
+imgsz: 640
+epochs: 72
+batch: 16
+
+dfine:
+  repo_dir: null
+  config_path: configs/dfine/custom/dfine_hgnetv2_s_custom.yml
+  weights_path: null
+  train_script: tools/train.py
+  infer_script: tools/inference/torch_inf.py
+  max_det: 1000
+  lr: 0.0002
+  extra_args: []
+
+eval_sweep:
+  conf_thresholds: [0.15, 0.20, 0.25, 0.30, 0.35, 0.45]
+  iou_thresholds: [null]
+  max_det: 1000
+  headline_conf: 0.25
+  headline_iou: null
+
+tiling:
+  enabled: false
+  tile_size: 640
+  overlap_ratio: 0.2
+  nms_iou_threshold: 0.5
+
+mlflow:
+  enabled: true
+  experiment_name: team29-sku110k-detection
+
+hf_hub:
+  repo_id: nous-engine/retail-cv-bi-artifacts
+  remote_dir: weights/detection
+  push_weights: true
+  push_manifest: true

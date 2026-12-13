@@ -22,6 +22,6 @@ body:
     attributes:
       label: "Goal & Acceptance Criteria"
       description: "Keep it concrete (~1 PR)."
-      placeholder: "- [ ] Implement module\n- [ ] Add unit tests (uv run pytest)\n- [ ] Update docs / PROJECT_STATE.md if milestone item"
+      placeholder: "- [ ] Implement module\n- [ ] Add unit tests (uv run pytest)\n- [ ] Report verified run IDs, SHAs, and metrics in PR description"
     validations:
       required: true

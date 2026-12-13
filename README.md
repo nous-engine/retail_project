@@ -2,6 +2,8 @@
 
 IIIT-Hyderabad & TalentSprint AIML Batch 27 (PGCP) Capstone Project 3 — dense retail shelf detection (`SKU-110K`), fine-grained & open-set product recognition (`RPC` + Indian store `I2`), DPDP-compliant Stage 0 edge privacy (`YuNet`), atomic SQLAlchemy inventory reconciliation, and guardrailed dual-mode LLM Business Intelligence (`qwen3.5:4b`).
 
+> **Live Project Knowledge Base:** [https://nous-engine-retail-kb.streamlit.app/](https://nous-engine-retail-kb.streamlit.app/) — grounded Q&A across repo docs & ADRs with **Teammate / Mentor / Stakeholder** PoV toggles, clickable GitHub citations, and auto-sync from `main`.
+
 ## Team Quickstart (Windows, macOS & Linux)
 
 **Prerequisites:** Git and [`uv`](https://docs.astral.sh/uv/getting-started/installation/). On **Windows**, run the commands below in **WSL2** or **Git Bash** (if using native **PowerShell** without `make`, substitute `Copy-Item .env.example .env` and run `uv run ruff check . ; uv run mypy src ; uv run pytest -ra`).

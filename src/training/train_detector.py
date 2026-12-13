@@ -1,0 +1,1007 @@
+"""Training and evaluation orchestration for Team 29 SKU-110K dense detectors."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+import logging
+import os
+import random
+import re
+import subprocess
+import tempfile
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Protocol
+
+import numpy as np
+import yaml
+from PIL import Image
+
+from src.data.hf_registry import push_artifact
+from src.evaluation.detection_eval import (
+    DetectionMetrics,
+    EvalManifest,
+    GroundTruthImage,
+    ImagePrediction,
+    PerImageCountRecord,
+    PredictedBox,
+    SweepResult,
+    evaluate_detections,
+    load_yolo_labels_dir,
+    run_goldman_sweep,
+    write_eval_manifest,
+)
+from src.training.config import DetectorTrainConfig, NmsMode, load_train_config
+
+if TYPE_CHECKING:
+    import mlflow as mlflow_types
+    from ultralytics import YOLO as UltralyticsYOLO
+
+logger = logging.getLogger(__name__)
+
+_COMMIT_SHA_RE = re.compile(r"(?:^|/)([0-9a-f]{40})(?:$|[/?#])")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_END2END_MAX_DET = 300
+_ULTRALYTICS_MIN_DUAL_HEAD_VERSION = (8, 4, 225)
+_DEFAULT_SPLITS_CSV = Path(__file__).resolve().parents[2] / "data" / "manifests" / "splits.csv"
+_DFINE_NOT_IMPLEMENTED_MSG = (
+    "DFineBackend real training/inference and 6-field YOLO exporter are scheduled for "
+    "CP2-2 (#18); configs/d4_dfine_s.yaml and --dry-run remain supported."
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _ResolvedEvalMode:
+    """Resolved evaluation mode name and sweep settings for a training backend."""
+
+    mode_name: str
+    predict_nms_mode: NmsMode
+    max_det: int
+    iou_thresholds: list[float | None]
+    headline_iou: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class TrainArtifacts:
+    """Artifacts emitted by a detector training backend."""
+
+    checkpoint_path: Path
+    output_dir: Path
+    extra_paths: dict[str, Path] = field(default_factory=dict)
+
+
+class DetectorBackend(Protocol):
+    """Backend protocol abstracting Ultralytics YOLO and D-FINE training/inference."""
+
+    def train(
+        self,
+        config: DetectorTrainConfig,
+        data_yaml: Path,
+        output_dir: Path,
+    ) -> TrainArtifacts:
+        """Train detector weights and return local artifact paths."""
+
+    def predict(
+        self,
+        config: DetectorTrainConfig,
+        artifacts: TrainArtifacts,
+        image_paths: Mapping[str, Path],
+        *,
+        nms_mode: NmsMode = "nms_auto",
+    ) -> list[ImagePrediction]:
+        """Run inference over image_paths and return ImagePrediction records."""
+
+
+def seed_everything(seed: int) -> None:
+    """Deterministically seed Python, NumPy, and PyTorch (if installed)."""
+    # Note: PYTHONHASHSEED affects child processes spawned after this call.
+    os.environ["PYTHONHASHSEED"] = str(seed)
+    random.seed(seed)
+    np.random.seed(seed)
+    try:
+        import torch
+
+        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+        torch.use_deterministic_algorithms(True, warn_only=True)
+    except ImportError:
+        logger.debug("torch not installed; skipping torch deterministic seeding")
+
+
+def get_git_sha(repo_dir: Path | None = None) -> str:
+    """Return current git HEAD SHA or 'unknown' when git metadata is unavailable."""
+    try:
+        res = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo_dir,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        sha = res.stdout.strip()
+        return sha if sha else "unknown"
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+
+
+def _compute_split_content_sha256(
+    data_yaml: Path,
+    ground_truths: Sequence[GroundTruthImage],
+) -> str:
+    """Compute deterministic SHA-256 over data_yaml bytes and loaded ground-truth boxes."""
+    digest = hashlib.sha256()
+    if data_yaml.is_file():
+        digest.update(data_yaml.read_bytes())
+    for gt in sorted(ground_truths, key=lambda item: item.image_id):
+        sorted_boxes = sorted(
+            (round(b.x1, 6), round(b.y1, 6), round(b.x2, 6), round(b.y2, 6)) for b in gt.boxes
+        )
+        digest.update(f"{gt.image_id}:{gt.width}x{gt.height}:{sorted_boxes}\n".encode())
+    return digest.hexdigest()
+
+
+def _parse_expected_csv_int(
+    row: Mapping[str, str],
+    field: str,
+    actual: int,
+    *,
+    split: str,
+    splits_csv: Path,
+) -> bool:
+    """Verify optional integer column in splits.csv matches actual count."""
+    raw_value = (row.get(field) or "").strip()
+    if not raw_value:
+        return True
+    try:
+        expected = int(raw_value)
+    except ValueError:
+        logger.warning(
+            "Invalid %s %r for split %r in %s; falling back to content SHA-256.",
+            field,
+            raw_value,
+            split,
+            splits_csv,
+        )
+        return False
+    if actual != expected:
+        logger.warning(
+            "Mounted split %r has %s=%d vs %d in %s; falling back to content SHA-256.",
+            split,
+            field,
+            actual,
+            expected,
+            splits_csv,
+        )
+        return False
+    return True
+
+
+def _resolve_split_shas(
+    data_yaml: Path,
+    ground_truths: Sequence[GroundTruthImage],
+    *,
+    split: str | None = None,
+    dataset_name: str = "sku110k",
+    splits_csv_path: Path | None = None,
+) -> tuple[str, str]:
+    """Return (split_manifest_sha256, loaded_content_sha256)."""
+    content_sha = _compute_split_content_sha256(data_yaml, ground_truths)
+    splits_csv = splits_csv_path if splits_csv_path is not None else _DEFAULT_SPLITS_CSV
+    if not (splits_csv.is_file() and split is not None):
+        return content_sha, content_sha
+
+    matched_row: dict[str, str] | None = None
+    with splits_csv.open("r", encoding="utf-8", newline="") as fh:
+        reader = csv.DictReader(fh)
+        for row in reader:
+            if (row.get("split") or "").strip() != split:
+                continue
+            if "dataset" in row and (row.get("dataset") or "").strip() != dataset_name:
+                continue
+            matched_row = row
+            break
+
+    if matched_row is None:
+        logger.warning(
+            "Split %r not found in %s; falling back to content SHA-256.",
+            split,
+            splits_csv,
+        )
+        return content_sha, content_sha
+
+    split_sha = (matched_row.get("split_sha256") or "").strip()
+    if not _SHA256_HEX_RE.fullmatch(split_sha):
+        logger.warning(
+            "Invalid split_sha256 %r for split %r in %s; falling back to content SHA-256.",
+            split_sha,
+            split,
+            splits_csv,
+        )
+        return content_sha, content_sha
+
+    total_boxes = sum(len(gt.boxes) for gt in ground_truths)
+    counts_match = _parse_expected_csv_int(
+        matched_row,
+        "image_count",
+        len(ground_truths),
+        split=split,
+        splits_csv=splits_csv,
+    ) and _parse_expected_csv_int(
+        matched_row,
+        "valid_box_count",
+        total_boxes,
+        split=split,
+        splits_csv=splits_csv,
+    )
+    if counts_match:
+        return split_sha, content_sha
+    return content_sha, content_sha
+
+
+def compute_split_manifest_sha256(
+    data_yaml: Path,
+    ground_truths: Sequence[GroundTruthImage],
+    *,
+    split: str | None = None,
+    dataset_name: str = "sku110k",
+    splits_csv_path: Path | None = None,
+) -> str:
+    """Compute SHA-256 fingerprint of the dataset split manifest or labels."""
+    split_sha, _ = _resolve_split_shas(
+        data_yaml,
+        ground_truths,
+        split=split,
+        dataset_name=dataset_name,
+        splits_csv_path=splits_csv_path,
+    )
+    return split_sha
+
+
+def _resolve_split_dirs(data_yaml: Path, split: str) -> tuple[Path, Path]:
+    yaml_path = data_yaml.resolve()
+    if not yaml_path.is_file():
+        raise FileNotFoundError(f"YOLO data YAML not found: {data_yaml}")
+    raw = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict) or split not in raw:
+        raise ValueError(f"data_yaml {yaml_path} must define split key {split!r}")
+
+    raw_path = raw.get("path")
+    if raw_path is None or str(raw_path).strip() == "":
+        base_dir = yaml_path.parent
+    else:
+        candidate = Path(str(raw_path))
+        base_dir = (
+            candidate if candidate.is_absolute() else (yaml_path.parent / candidate).resolve()
+        )
+
+    split_entry = Path(str(raw[split]))
+    images_dir = split_entry if split_entry.is_absolute() else (base_dir / split_entry).resolve()
+    if not images_dir.is_dir():
+        raise FileNotFoundError(f"Split images directory not found: {images_dir}")
+
+    # Standard YOLO layout: .../images/<split> -> .../labels/<split>
+    if images_dir.parent.name == "images":
+        labels_dir = images_dir.parent.parent / "labels" / images_dir.name
+    else:
+        labels_dir = images_dir.parent / "labels"
+    if not labels_dir.is_dir():
+        raise FileNotFoundError(f"Split labels directory not found: {labels_dir}")
+    return images_dir, labels_dir
+
+
+def load_dataset_split_from_yaml(
+    data_yaml: Path,
+    split: str,
+) -> tuple[list[GroundTruthImage], dict[str, Path]]:
+    """Load GroundTruthImage records and image paths from a YOLO data YAML."""
+    images_dir, labels_dir = _resolve_split_dirs(data_yaml, split)
+    valid_suffixes = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
+    image_paths: dict[str, Path] = {}
+    image_sizes: dict[str, tuple[int, int]] = {}
+
+    for img_path in sorted(images_dir.iterdir()):
+        if not img_path.is_file() or img_path.suffix.lower() not in valid_suffixes:
+            continue
+        image_id = img_path.stem
+        if image_id in image_paths:
+            raise ValueError(
+                f"Duplicate image stem {image_id!r} in {images_dir}: "
+                f"{image_paths[image_id].name!r} and {img_path.name!r}"
+            )
+        with Image.open(img_path) as im:
+            width, height = im.size
+        image_paths[image_id] = img_path
+        image_sizes[image_id] = (width, height)
+
+    if not image_sizes:
+        raise ValueError(f"No images found in {images_dir}")
+
+    ground_truths = load_yolo_labels_dir(labels_dir, image_sizes)
+    return ground_truths, image_paths
+
+
+class UltralyticsBackend:
+    """Ultralytics YOLO11s / YOLO26s training and prediction backend."""
+
+    @staticmethod
+    def _check_ultralytics_version_for_dual_head(version_str: str) -> None:
+        """Ensure installed ultralytics >= 8.4.225 when YOLO26 end2end_no_nms is requested."""
+        match = re.match(r"^\s*(\d+)\.(\d+)\.(\d+)", version_str)
+        if match is None:
+            raise RuntimeError(
+                f"Unable to parse ultralytics version {version_str!r}; "
+                "YOLO26 'end2end_no_nms' requires ultralytics>=8.4.225 "
+                "(8.4.8 ignores the `nms` argument on YOLO26 checkpoints)."
+            )
+        parsed = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+        if parsed < _ULTRALYTICS_MIN_DUAL_HEAD_VERSION:
+            raise RuntimeError(
+                f"Installed ultralytics {version_str!r} is below 8.4.225; "
+                "ultralytics 8.4.8 ignores `nms` on YOLO26 checkpoints. "
+                "Upgrade to ultralytics>=8.4.225 to run 'end2end_no_nms'."
+            )
+
+    @staticmethod
+    def build_predict_kwargs(
+        config: DetectorTrainConfig,
+        *,
+        nms_mode: NmsMode,
+    ) -> dict[str, Any]:
+        """Build Ultralytics model.predict kwargs for nms_auto vs. end2end_no_nms."""
+        base: dict[str, Any] = {
+            "imgsz": config.imgsz,
+            "conf": config.ultralytics.predict_conf_floor,
+            "device": config.ultralytics.device,
+            "verbose": False,
+        }
+        if nms_mode == "nms_auto":
+            base["nms"] = None
+            base["iou"] = 0.90
+            base["max_det"] = config.ultralytics.max_det
+        elif nms_mode == "end2end_no_nms":
+            base["nms"] = False
+            base["max_det"] = min(config.ultralytics.max_det, _END2END_MAX_DET)
+        else:
+            raise ValueError(f"Unsupported Ultralytics nms_mode: {nms_mode!r}")
+        return base
+
+    def train(
+        self,
+        config: DetectorTrainConfig,
+        data_yaml: Path,
+        output_dir: Path,
+    ) -> TrainArtifacts:
+        """Train an Ultralytics YOLO model and preserve unfused best.pt weights."""
+        import ultralytics
+        from ultralytics import YOLO
+
+        if "end2end_no_nms" in config.ultralytics.nms_modes:
+            self._check_ultralytics_version_for_dual_head(
+                str(getattr(ultralytics, "__version__", ""))
+            )
+
+        seed_everything(config.seed)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        model: UltralyticsYOLO = YOLO(config.model_name)
+
+        train_kwargs: dict[str, Any] = {
+            "data": str(data_yaml),
+            "epochs": config.epochs,
+            "imgsz": config.imgsz,
+            "batch": config.batch,
+            "seed": config.seed,
+            "deterministic": True,
+            "optimizer": config.ultralytics.optimizer,
+            "lr0": config.ultralytics.lr0,
+            "lrf": config.ultralytics.lrf,
+            "weight_decay": config.ultralytics.weight_decay,
+            "warmup_epochs": config.ultralytics.warmup_epochs,
+            "mosaic": config.ultralytics.mosaic,
+            "close_mosaic": config.ultralytics.close_mosaic,
+            "patience": config.ultralytics.patience,
+            "workers": config.ultralytics.workers,
+            "amp": config.ultralytics.amp,
+            "device": config.ultralytics.device,
+            "project": str(output_dir),
+            "name": config.run_id,
+            "exist_ok": True,
+        }
+        # Ultralytics saves .pt checkpoints unfused; model.fuse() is never called prior to eval.
+        model.train(**train_kwargs)
+
+        run_dir = output_dir / config.run_id
+        best_pt = run_dir / "weights" / "best.pt"
+        if not best_pt.is_file():
+            last_pt = run_dir / "weights" / "last.pt"
+            if last_pt.is_file():
+                best_pt = last_pt
+            else:
+                raise FileNotFoundError(
+                    f"Expected checkpoint not found under {run_dir / 'weights'}"
+                )
+
+        extra: dict[str, Path] = {}
+        last_pt = run_dir / "weights" / "last.pt"
+        if last_pt.is_file():
+            extra["last_pt"] = last_pt
+        return TrainArtifacts(checkpoint_path=best_pt, output_dir=run_dir, extra_paths=extra)
+
+    def predict(
+        self,
+        config: DetectorTrainConfig,
+        artifacts: TrainArtifacts,
+        image_paths: Mapping[str, Path],
+        *,
+        nms_mode: NmsMode = "nms_auto",
+    ) -> list[ImagePrediction]:
+        """Run Ultralytics prediction on images using the unfused checkpoint."""
+        import ultralytics
+        from ultralytics import YOLO
+
+        if nms_mode == "end2end_no_nms":
+            self._check_ultralytics_version_for_dual_head(
+                str(getattr(ultralytics, "__version__", ""))
+            )
+
+        model: UltralyticsYOLO = YOLO(str(artifacts.checkpoint_path))
+        predict_kwargs = self.build_predict_kwargs(config, nms_mode=nms_mode)
+
+        ordered_ids = sorted(image_paths)
+        chunk_size = max(1, min(config.batch, 16))
+        predictions: list[ImagePrediction] = []
+        for start in range(0, len(ordered_ids), chunk_size):
+            chunk_ids = ordered_ids[start : start + chunk_size]
+            chunk_sources = [str(image_paths[img_id]) for img_id in chunk_ids]
+            chunk_results = list(model.predict(source=chunk_sources, stream=True, **predict_kwargs))
+            if len(chunk_results) != len(chunk_ids):
+                raise RuntimeError(
+                    f"Ultralytics predict returned {len(chunk_results)} result(s) "
+                    f"for {len(chunk_ids)} input image(s)"
+                )
+            for image_id, result in zip(chunk_ids, chunk_results, strict=True):
+                boxes_obj = getattr(result, "boxes", None)
+                pred_boxes: list[PredictedBox] = []
+                if boxes_obj is not None and len(boxes_obj) > 0:
+                    xyxy_list = boxes_obj.xyxy.cpu().tolist()
+                    conf_list = boxes_obj.conf.cpu().tolist()
+                    cls_list = boxes_obj.cls.cpu().tolist()
+                    for coords, score, cls_raw in zip(xyxy_list, conf_list, cls_list, strict=True):
+                        pred_boxes.append(
+                            PredictedBox(
+                                x1=float(coords[0]),
+                                y1=float(coords[1]),
+                                x2=float(coords[2]),
+                                y2=float(coords[3]),
+                                score=float(score),
+                                class_id=int(cls_raw),
+                            )
+                        )
+                predictions.append(ImagePrediction(image_id=image_id, boxes=pred_boxes))
+        return predictions
+
+
+class DFineBackend:
+    """Subprocess adapter for D-FINE dense detector training and inference."""
+
+    def _validate_repo(self, config: DetectorTrainConfig) -> Path:
+        if not config.dfine.repo_dir:
+            raise FileNotFoundError(
+                "D-FINE repository path is missing (`dfine.repo_dir` is unset). "
+                "Clone https://github.com/Peterande/D-FINE and set `dfine.repo_dir` in the YAML config."
+            )
+        repo_path = Path(config.dfine.repo_dir).resolve()
+        if not repo_path.is_dir():
+            raise FileNotFoundError(
+                f"D-FINE repository directory does not exist: {repo_path}. "
+                "Clone D-FINE to that path or update `dfine.repo_dir` in the YAML config."
+            )
+        return repo_path
+
+    def _resolve_dfine_config(self, repo_path: Path, config: DetectorTrainConfig) -> Path:
+        if not config.dfine.config_path:
+            raise ValueError("dfine.config_path must be set for D-FINE")
+        dfine_cfg = Path(config.dfine.config_path)
+        if not dfine_cfg.is_absolute():
+            dfine_cfg = repo_path / dfine_cfg
+        dfine_cfg = dfine_cfg.resolve()
+        if not dfine_cfg.is_file():
+            raise FileNotFoundError(f"D-FINE model config not found: {dfine_cfg}")
+        return dfine_cfg
+
+    def train(
+        self,
+        config: DetectorTrainConfig,
+        data_yaml: Path,
+        output_dir: Path,
+    ) -> TrainArtifacts:
+        """Fail closed until CP2-2 (#18) verified D-FINE training runner lands."""
+        del data_yaml
+        repo_path = self._validate_repo(config)
+        train_script = (repo_path / config.dfine.train_script).resolve()
+        if not train_script.is_file():
+            raise FileNotFoundError(f"D-FINE training script not found: {train_script}")
+        self._resolve_dfine_config(repo_path, config)
+        if config.dfine.weights_path:
+            weights_path = Path(config.dfine.weights_path)
+            if not weights_path.is_absolute():
+                weights_path = repo_path / weights_path
+            weights_path.resolve()
+        run_dir = output_dir.resolve() / config.run_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+        raise NotImplementedError(_DFINE_NOT_IMPLEMENTED_MSG)
+
+    def predict(
+        self,
+        config: DetectorTrainConfig,
+        artifacts: TrainArtifacts,
+        image_paths: Mapping[str, Path],
+        *,
+        nms_mode: NmsMode = "nms_auto",
+    ) -> list[ImagePrediction]:
+        """Fail closed until CP2-2 (#18) D-FINE 6-field YOLO exporter lands."""
+        del image_paths, nms_mode
+        repo_path = self._validate_repo(config)
+        infer_script = (repo_path / config.dfine.infer_script).resolve()
+        if not infer_script.is_file():
+            raise FileNotFoundError(f"D-FINE inference script not found: {infer_script}")
+        self._resolve_dfine_config(repo_path, config)
+        artifacts.checkpoint_path.resolve()
+        pred_parent = artifacts.output_dir.resolve()
+        pred_parent.mkdir(parents=True, exist_ok=True)
+        Path(tempfile.mkdtemp(prefix="predictions_", dir=pred_parent))
+        raise NotImplementedError(_DFINE_NOT_IMPLEMENTED_MSG)
+
+
+def _select_backend(config: DetectorTrainConfig) -> DetectorBackend:
+    if config.backend == "ultralytics":
+        return UltralyticsBackend()
+    if config.backend == "dfine":
+        return DFineBackend()
+    raise ValueError(f"Unsupported backend: {config.backend!r}")
+
+
+def _extract_commit_sha(commit_url: str) -> str:
+    match = _COMMIT_SHA_RE.search(commit_url)
+    if match is None:
+        raise ValueError(f"Could not extract 40-char commit SHA from HF URL: {commit_url!r}")
+    return match.group(1)
+
+
+def _log_to_mlflow(
+    config: DetectorTrainConfig,
+    manifest: EvalManifest,
+    manifest_path: Path,
+    *,
+    require_mlflow: bool,
+) -> None:
+    if not config.mlflow.enabled:
+        if require_mlflow:
+            raise ValueError("--require-mlflow cannot be combined with mlflow.enabled=false")
+        return
+    try:
+        import mlflow as _mlflow
+    except ImportError as exc:
+        if require_mlflow:
+            raise RuntimeError(
+                "MLflow logging requested (--require-mlflow), but mlflow is not installed."
+            ) from exc
+        logger.warning("mlflow is not installed; skipping MLflow logging for %s", manifest.run_id)
+        return
+
+    try:
+        mlflow: mlflow_types = _mlflow
+        if config.mlflow.tracking_uri:
+            mlflow.set_tracking_uri(config.mlflow.tracking_uri)
+        mlflow.set_experiment(config.mlflow.experiment_name)
+        run_name = config.mlflow.run_name or manifest.run_id
+        with mlflow.start_run(run_name=run_name):
+            mlflow.log_params(
+                {
+                    "experiment_id": manifest.experiment_id,
+                    "run_id": manifest.run_id,
+                    "backend": config.backend,
+                    "model_family": manifest.model_family,
+                    "imgsz": config.imgsz,
+                    "epochs": config.epochs,
+                    "batch": config.batch,
+                    "seed": config.seed,
+                    **{f"inf_{k}": v for k, v in manifest.inference_params.items()},
+                }
+            )
+            hl = manifest.headline_metrics
+            mlflow.log_metrics(
+                {
+                    "map50": hl.map50,
+                    "map50_95": hl.map50_95,
+                    "precision_at_conf": hl.precision_at_conf,
+                    "recall_at_conf": hl.recall_at_conf,
+                    "count_mae": hl.count.mae,
+                    "count_rmse": hl.count.rmse,
+                    "signed_count_bias": hl.count.signed_bias,
+                    "exact_count_rate": hl.count.exact_count_rate,
+                }
+            )
+            mlflow.log_artifact(str(manifest_path))
+    except Exception as exc:
+        if require_mlflow:
+            raise
+        logger.warning(
+            "MLflow logging failed for %s (%s); keeping written manifest %s",
+            manifest.run_id,
+            exc,
+            manifest_path,
+        )
+
+
+def _resolve_eval_modes_and_sweeps(config: DetectorTrainConfig) -> list[_ResolvedEvalMode]:
+    """Resolve effective mode names, max_det caps, and Goldman IoU grids for a config."""
+    if config.backend == "dfine":
+        return [
+            _ResolvedEvalMode(
+                mode_name="dfine_end2end",
+                predict_nms_mode="nms_auto",
+                max_det=min(config.dfine.max_det, config.eval_sweep.max_det),
+                iou_thresholds=[None],
+                headline_iou=None,
+            )
+        ]
+
+    resolved: list[_ResolvedEvalMode] = []
+    for mode in config.ultralytics.nms_modes:
+        if mode == "end2end_no_nms":
+            resolved.append(
+                _ResolvedEvalMode(
+                    mode_name="end2end_no_nms",
+                    predict_nms_mode="end2end_no_nms",
+                    max_det=min(
+                        config.ultralytics.max_det,
+                        config.eval_sweep.max_det,
+                        _END2END_MAX_DET,
+                    ),
+                    iou_thresholds=[None],
+                    headline_iou=None,
+                )
+            )
+        else:
+            resolved.append(
+                _ResolvedEvalMode(
+                    mode_name="nms_auto",
+                    predict_nms_mode="nms_auto",
+                    max_det=min(config.ultralytics.max_det, config.eval_sweep.max_det),
+                    iou_thresholds=list(config.eval_sweep.iou_thresholds),
+                    headline_iou=config.eval_sweep.headline_iou,
+                )
+            )
+    return resolved
+
+
+def _resolve_manifest_path(
+    base_manifest_out: Path,
+    mode_name: str,
+    total_modes: int,
+) -> Path:
+    if total_modes == 1:
+        return base_manifest_out
+    return base_manifest_out.with_name(
+        f"{base_manifest_out.stem}_{mode_name}{base_manifest_out.suffix}"
+    )
+
+
+def run_training_pipeline(
+    config: DetectorTrainConfig,
+    *,
+    data_yaml: Path,
+    output_dir: Path,
+    manifest_out: Path,
+    push_hf: bool = False,
+    require_mlflow: bool = False,
+    backend: DetectorBackend | None = None,
+    ground_truths: Sequence[GroundTruthImage] | None = None,
+) -> list[EvalManifest]:
+    """Run deterministic detector training, Goldman sweep evaluation, and manifest emission."""
+    if config.tiling.enabled:
+        raise NotImplementedError("Static-photo tiling ablation is scheduled for CP2-2 (#18)")
+    if require_mlflow and not config.mlflow.enabled:
+        raise ValueError("--require-mlflow cannot be combined with mlflow.enabled=false")
+
+    seed_everything(config.seed)
+    active_backend = backend if backend is not None else _select_backend(config)
+
+    if ground_truths is None:
+        loaded_gts, image_paths = load_dataset_split_from_yaml(data_yaml, config.split)
+    else:
+        loaded_gts = list(ground_truths)
+        image_paths = {gt.image_id: Path(f"{gt.image_id}.jpg") for gt in loaded_gts}
+
+    split_sha, split_content_sha = _resolve_split_shas(
+        data_yaml,
+        loaded_gts,
+        split=config.split,
+        dataset_name=config.dataset_name,
+    )
+    git_sha = get_git_sha()
+    artifacts = active_backend.train(config, data_yaml, output_dir)
+
+    resolved_modes = _resolve_eval_modes_and_sweeps(config)
+    evaluated_modes: list[
+        tuple[
+            _ResolvedEvalMode,
+            int,
+            int,
+            SweepResult,
+            DetectionMetrics,
+            list[PerImageCountRecord],
+        ]
+    ] = []
+
+    for resolved in resolved_modes:
+        predictions = active_backend.predict(
+            config,
+            artifacts,
+            image_paths,
+            nms_mode=resolved.predict_nms_mode,
+        )
+        effective_max_det = resolved.max_det
+        truncated_gt_images = sum(1 for gt in loaded_gts if len(gt.boxes) > effective_max_det)
+        pred_hit_max_det_cap_images = sum(
+            1 for pred in predictions if len(pred.boxes) >= effective_max_det
+        )
+        if truncated_gt_images > 0:
+            logger.warning(
+                "Mode %s prediction cap (max_det=%d) binds on %d shelf image(s) with >%d GT items",
+                resolved.mode_name,
+                effective_max_det,
+                truncated_gt_images,
+                effective_max_det,
+            )
+
+        sweep = run_goldman_sweep(
+            loaded_gts,
+            predictions,
+            conf_thresholds=config.eval_sweep.conf_thresholds,
+            iou_thresholds=resolved.iou_thresholds,
+            max_det=effective_max_det,
+        )
+        headline_metrics, count_records = evaluate_detections(
+            loaded_gts,
+            predictions,
+            conf_threshold=config.eval_sweep.headline_conf,
+            iou_threshold=resolved.headline_iou,
+            max_det=effective_max_det,
+        )
+        evaluated_modes.append(
+            (
+                resolved,
+                truncated_gt_images,
+                pred_hit_max_det_cap_images,
+                sweep,
+                headline_metrics,
+                count_records,
+            )
+        )
+
+    hf_weight_ref: str | None = None
+    if push_hf and config.hf_hub.push_weights:
+        remote_weight = f"{config.hf_hub.remote_dir.rstrip('/')}/{config.run_id}/{artifacts.checkpoint_path.name}"
+        commit_url = push_artifact(
+            local_path=artifacts.checkpoint_path,
+            path_in_repo=remote_weight,
+            commit_message=f"feat({config.experiment_id.lower()}): upload {config.run_id} weights",
+            repo_id=config.hf_hub.repo_id,
+        )
+        commit_sha = _extract_commit_sha(commit_url)
+        hf_weight_ref = f"{config.hf_hub.repo_id}@{commit_sha}:{remote_weight}"
+
+    manifests: list[EvalManifest] = []
+    for (
+        resolved,
+        truncated_gt_images,
+        pred_hit_max_det_cap_images,
+        sweep,
+        headline_metrics,
+        count_records,
+    ) in evaluated_modes:
+        run_id = (
+            config.run_id if len(resolved_modes) == 1 else f"{config.run_id}_{resolved.mode_name}"
+        )
+        manifest_path = _resolve_manifest_path(
+            manifest_out, resolved.mode_name, len(resolved_modes)
+        )
+
+        manifest = EvalManifest(
+            run_id=run_id,
+            experiment_id=config.experiment_id,
+            created_at_utc=datetime.now(UTC).isoformat(),
+            git_sha=git_sha,
+            dataset_name=config.dataset_name,
+            split=config.split,
+            split_manifest_sha256=split_sha,
+            model_family=config.model_name,
+            hf_artifact_ref=hf_weight_ref,
+            inference_params={
+                "backend": config.backend,
+                "imgsz": config.imgsz,
+                "nms_mode": resolved.mode_name,
+                "predict_nms_arg": (
+                    False if resolved.predict_nms_mode == "end2end_no_nms" else None
+                )
+                if config.backend == "ultralytics"
+                else None,
+                "predict_conf_floor": config.ultralytics.predict_conf_floor
+                if config.backend == "ultralytics"
+                else None,
+                "headline_conf": config.eval_sweep.headline_conf,
+                "headline_iou": resolved.headline_iou,
+                "max_det": resolved.max_det,
+                "max_det_comparable_to_1000": resolved.max_det == 1000,
+                "max_det_cap_truncation_images": truncated_gt_images,
+                "pred_hit_max_det_cap_images": pred_hit_max_det_cap_images,
+                "save_unfused": config.ultralytics.save_unfused
+                if config.backend == "ultralytics"
+                else False,
+                "split_content_sha256": split_content_sha,
+            },
+            headline_metrics=headline_metrics,
+            goldman_sweep=sweep,
+            per_image_counts=count_records,
+        )
+        write_eval_manifest(manifest, manifest_path)
+
+        if push_hf and config.hf_hub.push_manifest:
+            remote_manifest = f"manifests/{run_id}.json"
+            push_artifact(
+                local_path=manifest_path,
+                path_in_repo=remote_manifest,
+                commit_message=f"feat({config.experiment_id.lower()}): upload {run_id} eval manifest",
+                repo_id=config.hf_hub.repo_id,
+            )
+
+        _log_to_mlflow(config, manifest, manifest_path, require_mlflow=require_mlflow)
+        manifests.append(manifest)
+
+    return manifests
+
+
+def build_execution_plan(
+    config: DetectorTrainConfig,
+    *,
+    data_yaml: Path | None,
+    output_dir: Path,
+    manifest_out: Path,
+    push_hf: bool,
+) -> dict[str, Any]:
+    """Build a structured dry-run execution plan without running training."""
+    resolved_modes = _resolve_eval_modes_and_sweeps(config)
+    return {
+        "dry_run": True,
+        "experiment_id": config.experiment_id,
+        "run_id": config.run_id,
+        "backend": config.backend,
+        "model_name": config.model_name,
+        "dataset_name": config.dataset_name,
+        "split": config.split,
+        "seed": config.seed,
+        "imgsz": config.imgsz,
+        "epochs": config.epochs,
+        "batch": config.batch,
+        "nms_modes": [m.mode_name for m in resolved_modes],
+        "max_det": max(m.max_det for m in resolved_modes),
+        "eval_modes": [
+            {
+                "mode": m.mode_name,
+                "max_det": m.max_det,
+                "iou_thresholds": m.iou_thresholds,
+                "headline_iou": m.headline_iou,
+            }
+            for m in resolved_modes
+        ],
+        "data_yaml": str(data_yaml) if data_yaml is not None else None,
+        "output_dir": str(output_dir),
+        "manifest_out": str(manifest_out),
+        "push_hf": push_hf,
+        "hf_repo_id": config.hf_hub.repo_id,
+        "goldman_sweep": {
+            "conf_thresholds": config.eval_sweep.conf_thresholds,
+            "iou_thresholds": resolved_modes[0].iou_thresholds
+            if len(resolved_modes) == 1
+            else config.eval_sweep.iou_thresholds,
+            "headline_conf": config.eval_sweep.headline_conf,
+            "headline_iou": resolved_modes[0].headline_iou
+            if len(resolved_modes) == 1
+            else config.eval_sweep.headline_iou,
+        },
+    }
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m src.training.train_detector",
+        description="Train and Goldman-evaluate SKU-110K dense shelf detectors.",
+    )
+    parser.add_argument("--config", type=Path, required=True, help="Path to YAML config file.")
+    parser.add_argument(
+        "--data-yaml",
+        type=Path,
+        default=None,
+        help="Path to YOLO data YAML (required unless --dry-run).",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=Path("runs/detection"),
+        help="Directory for training runs and checkpoints.",
+    )
+    parser.add_argument(
+        "--manifest-out",
+        type=Path,
+        default=Path("evals/manifests/eval_manifest.json"),
+        help="Output path for the JSON EvalManifest.",
+    )
+    parser.add_argument(
+        "--push-hf",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Upload trained weights and manifest to private HF Hub.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate config and print structured execution plan without training.",
+    )
+    parser.add_argument(
+        "--require-mlflow",
+        action="store_true",
+        help="Fail instead of warning if mlflow is not installed.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for SKU-110K detector training and Goldman evaluation."""
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    args = _build_parser().parse_args(argv)
+    config = load_train_config(args.config)
+
+    if args.dry_run:
+        plan = build_execution_plan(
+            config,
+            data_yaml=args.data_yaml,
+            output_dir=args.output_dir,
+            manifest_out=args.manifest_out,
+            push_hf=bool(args.push_hf),
+        )
+        print(json.dumps(plan, indent=2))
+        return 0
+
+    if args.data_yaml is None:
+        raise ValueError("--data-yaml is required when --dry-run is not set")
+
+    manifests = run_training_pipeline(
+        config,
+        data_yaml=args.data_yaml,
+        output_dir=args.output_dir,
+        manifest_out=args.manifest_out,
+        push_hf=bool(args.push_hf),
+        require_mlflow=bool(args.require_mlflow),
+    )
+    for manifest in manifests:
+        logger.info(
+            "Completed %s (%s): mAP@50=%.4f, count_MAE=%.2f",
+            manifest.run_id,
+            manifest.inference_params.get("nms_mode"),
+            manifest.headline_metrics.map50,
+            manifest.headline_metrics.count.mae,
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
