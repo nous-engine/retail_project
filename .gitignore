@@ -64,3 +64,14 @@ results/plots/**
 .idea/
 .DS_Store
 Thumbs.db
+
+# Large manifests hosted on Private HF Hub (pull via make hf-pull)
+data/manifests/rpc_eval_manifest.csv
+data/hf_cache/
+
+# Private store media & env variants (never commit to public repo)
+.env.*
+!.env.example
+data/indian_store/**
+!data/indian_store/.gitkeep
+/docs/local/

@@ -35,6 +35,7 @@ logger = logging.getLogger(__name__)
 
 SKU110K_CANONICAL_CLASS_ID = 0
 SKU110K_CANONICAL_CLASS_NAME = "product"
+ALLOWED_SOURCE_CLASSES: frozenset[str] = frozenset({"object", "product"})
 OFFICIAL_SPLITS: tuple[str, ...] = ("train", "val", "test")
 MAX_ROUNDTRIP_ERROR_PX = 1.0
 
@@ -72,6 +73,7 @@ class SplitAuditSummary:
     image_count: int
     valid_box_count: int
     invalid_box_count: int
+    clipped_box_count: int
     corrupt_image_count: int
     max_roundtrip_error_px: float
     split_sha256: str
@@ -247,6 +249,9 @@ def validate_box(
     Returns (validated_box_or_none, reason_or_none, action_taken).
     Anomalies are ALWAYS reported BEFORE any optional clipping.
     """
+    if box.source_class not in ALLOWED_SOURCE_CLASSES:
+        return None, "invalid_source_class", "quarantined"
+
     coords = (box.x1, box.y1, box.x2, box.y2)
     if not all(math.isfinite(v) for v in coords):
         return None, "non_finite_coordinates", "quarantined"
@@ -361,9 +366,10 @@ def audit_and_convert_sku110k(
         out_lbl_dir.mkdir(parents=True, exist_ok=True)
 
         valid_images_for_qa: list[tuple[str, Path, list[ValidatedBox]]] = []
-        split_file_hashes: list[tuple[str, str]] = []
+        split_file_hashes: list[tuple[str, str, str]] = []
         valid_box_count = 0
         invalid_box_count = 0
+        clipped_box_count = 0
         corrupt_image_count = 0
         max_err_px = 0.0
 
@@ -422,12 +428,6 @@ def audit_and_convert_sku110k(
                 continue
 
             dec_h, dec_w = decoded.shape[:2]
-            file_sha = compute_file_sha256(img_path)
-            split_file_hashes.append((image_name, file_sha))
-            hashed_images.append(
-                (split, image_name, compute_dhash64(np.asarray(decoded, dtype=np.uint8)))
-            )
-
             validated_boxes: list[ValidatedBox] = []
             yolo_lines: list[str] = []
 
@@ -461,7 +461,10 @@ def audit_and_convert_sku110k(
                     allow_clip_oob=allow_clip_oob,
                 )
                 if reason is not None:
-                    invalid_box_count += 1
+                    if action == "clipped":
+                        clipped_box_count += 1
+                    else:
+                        invalid_box_count += 1
                     invalid_box_records.append(
                         {
                             "split": split,
@@ -485,18 +488,33 @@ def audit_and_convert_sku110k(
                     validated_boxes.append(vbox)
                     valid_box_count += 1
 
-            _link_or_copy(img_path, out_img_dir / image_name, use_symlink=symlink_images)
-            label_stem = Path(image_name).stem
-            (out_lbl_dir / f"{label_stem}.txt").write_text(
-                "\n".join(yolo_lines) + ("\n" if yolo_lines else ""),
-                encoding="utf-8",
+            hashed_images.append(
+                (split, image_name, compute_dhash64(np.asarray(decoded, dtype=np.uint8)))
             )
+
+            label_stem = Path(image_name).stem
+            out_img_path = out_img_dir / image_name
+            out_lbl_path = out_lbl_dir / f"{label_stem}.txt"
+            if not yolo_lines:
+                quarantined_image_records.append(
+                    {"split": split, "image_name": image_name, "reason": "all_boxes_invalid"}
+                )
+                out_img_path.unlink(missing_ok=True)
+                out_lbl_path.unlink(missing_ok=True)
+                (qa_dir / split / f"qa_{label_stem}.jpg").unlink(missing_ok=True)
+                continue
+
+            _link_or_copy(img_path, out_img_path, use_symlink=symlink_images)
+            out_lbl_path.write_text("\n".join(yolo_lines) + "\n", encoding="utf-8")
+            file_sha = compute_file_sha256(img_path)
+            label_sha = compute_file_sha256(out_lbl_path)
+            split_file_hashes.append((image_name, file_sha, label_sha))
             valid_images_for_qa.append((image_name, img_path, validated_boxes))
 
-        # Deterministic SHA-256 over sorted (filename, file_sha256) pairs
+        # Deterministic SHA-256 over sorted (filename, image_sha256, label_sha256) tuples
         split_digest = hashlib.sha256()
-        for fname, fsha in sorted(split_file_hashes):
-            split_digest.update(f"{fname}:{fsha}\n".encode())
+        for fname, img_sha, lbl_sha in sorted(split_file_hashes):
+            split_digest.update(f"{fname}:{img_sha}:{lbl_sha}\n".encode())
         split_sha256 = split_digest.hexdigest()
 
         # Render visual QA overlays (>=20 per split when available)
@@ -518,6 +536,7 @@ def audit_and_convert_sku110k(
             image_count=len(split_file_hashes),
             valid_box_count=valid_box_count,
             invalid_box_count=invalid_box_count,
+            clipped_box_count=clipped_box_count,
             corrupt_image_count=corrupt_image_count,
             max_roundtrip_error_px=max_err_px,
             split_sha256=split_sha256,
@@ -601,6 +620,7 @@ def audit_and_convert_sku110k(
             "image_count",
             "valid_box_count",
             "invalid_box_count",
+            "clipped_box_count",
             "corrupt_image_count",
             "max_roundtrip_error_px",
             "split_sha256",
@@ -615,6 +635,7 @@ def audit_and_convert_sku110k(
                 "image_count": s.image_count,
                 "valid_box_count": s.valid_box_count,
                 "invalid_box_count": s.invalid_box_count,
+                "clipped_box_count": s.clipped_box_count,
                 "corrupt_image_count": s.corrupt_image_count,
                 "max_roundtrip_error_px": f"{s.max_roundtrip_error_px:.6f}",
                 "split_sha256": s.split_sha256,

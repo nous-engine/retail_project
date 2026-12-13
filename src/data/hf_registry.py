@@ -10,11 +10,35 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import re
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_HF_REPO_ID = "nous-engine/retail-cv-bi-artifacts"
+_COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def _resolve_token(token: str | None) -> str:
+    """Resolve HF token from explicit argument or HF_TOKEN env var, failing fast if blank."""
+    resolved = token if token is not None else os.getenv("HF_TOKEN")
+    if resolved is None or not resolved.strip():
+        raise ValueError(
+            "HF_TOKEN is missing or blank. Set HF_TOKEN in .env/environment or pass token explicitly."
+        )
+    return resolved.strip()
+
+
+def _validate_path_in_repo(path_in_repo: str) -> str:
+    """Reject blank, leading-slash, or path-traversal repository paths."""
+    if not path_in_repo or not path_in_repo.strip():
+        raise ValueError("path_in_repo must be a non-empty relative path.")
+    cleaned = path_in_repo.strip()
+    if cleaned.startswith("/") or cleaned.startswith("\\"):
+        raise ValueError(f"path_in_repo must be relative (cannot start with '/'): {path_in_repo!r}")
+    if ".." in cleaned:
+        raise ValueError(f"path_in_repo must not contain '..': {path_in_repo!r}")
+    return cleaned
 
 
 def push_artifact(
@@ -25,18 +49,19 @@ def push_artifact(
     token: str | None = None,
 ) -> str:
     """Upload a local artifact to the private Team 29 HF Hub repo and return commit URL."""
-    from huggingface_hub import HfApi
-
+    clean_repo_path = _validate_path_in_repo(path_in_repo)
+    resolved_token = _resolve_token(token)
     if not local_path.is_file():
         raise FileNotFoundError(f"Artifact not found: {local_path}")
 
-    resolved_repo = repo_id or os.getenv("HF_REPO_ID", DEFAULT_HF_REPO_ID)
-    resolved_token = token or os.getenv("HF_TOKEN")
+    from huggingface_hub import HfApi
+
+    resolved_repo = (repo_id or os.getenv("HF_REPO_ID") or DEFAULT_HF_REPO_ID).strip()
     api = HfApi(token=resolved_token)
     info = api.upload_file(
         path_or_fileobj=str(local_path),
-        path_in_repo=path_in_repo,
-        repo_id=(resolved_repo or DEFAULT_HF_REPO_ID),
+        path_in_repo=clean_repo_path,
+        repo_id=resolved_repo,
         repo_type="model",
         commit_message=commit_message,
     )
@@ -49,23 +74,35 @@ def pull_artifact(
     local_dir: Path,
     repo_id: str | None = None,
     token: str | None = None,
+    require_pinned: bool = True,
 ) -> Path:
     """Download a pinned artifact revision (commit SHA or tag) from private HF Hub."""
-    from huggingface_hub import hf_hub_download
+    clean_repo_path = _validate_path_in_repo(path_in_repo)
+    resolved_token = _resolve_token(token)
 
-    if not revision or revision.strip().lower() == "main":
+    rev = revision.strip() if revision else ""
+    if require_pinned:
+        if not _COMMIT_SHA_RE.fullmatch(rev):
+            raise ValueError(
+                "pull_artifact requires a 40-char lowercase hex commit SHA when "
+                f"require_pinned=True, got {revision!r}"
+            )
+    elif not rev:
+        raise ValueError("revision must be non-empty.")
+    elif rev.lower() == "main":
         logger.warning(
             "Pulling unpinned revision '%s'. Pin an exact commit SHA for reproducible evals.",
             revision,
         )
 
-    resolved_repo = repo_id or os.getenv("HF_REPO_ID", DEFAULT_HF_REPO_ID)
-    resolved_token = token or os.getenv("HF_TOKEN")
+    from huggingface_hub import hf_hub_download
+
+    resolved_repo = (repo_id or os.getenv("HF_REPO_ID") or DEFAULT_HF_REPO_ID).strip()
     local_dir.mkdir(parents=True, exist_ok=True)
     downloaded = hf_hub_download(
-        repo_id=(resolved_repo or DEFAULT_HF_REPO_ID),
-        filename=path_in_repo,
-        revision=revision,
+        repo_id=resolved_repo,
+        filename=clean_repo_path,
+        revision=rev,
         repo_type="model",
         local_dir=str(local_dir),
         token=resolved_token,
@@ -91,6 +128,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_pull.add_argument("--revision", type=str, required=True)
     p_pull.add_argument("--local-dir", type=Path, default=Path("checkpoints"))
     p_pull.add_argument("--repo-id", type=str, default=None)
+    p_pull.add_argument("--allow-unpinned", action="store_true")
     return parser
 
 
@@ -113,6 +151,7 @@ def main(argv: list[str] | None = None) -> int:
             revision=args.revision,
             local_dir=args.local_dir,
             repo_id=args.repo_id,
+            require_pinned=not args.allow_unpinned,
         )
         logger.info("Downloaded artifact -> %s", out)
         return 0

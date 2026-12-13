@@ -1,5 +1,8 @@
 name: CI — Quality, Tests & Security
 
+permissions:
+  contents: read
+
 on:
   pull_request:
     branches: [main]
@@ -21,6 +24,26 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Guard public-repo boundary (no private data or binary artifacts)
+        run: |
+          python3 -c '
+          from pathlib import Path
+          import subprocess, sys
+          paths = [p for p in subprocess.check_output(["git", "ls-files", "-z"]).decode("utf-8", "surrogateescape").split("\0") if p]
+          bad = [
+              p for p in paths
+              if Path(p).name != ".gitkeep"
+              and (
+                  p.lower().startswith(("data/indian_store/", "data/hf_cache/"))
+                  or p.lower().endswith((".pt", ".onnx", ".faiss"))
+              )
+          ]
+          if bad:
+              print("::error::Forbidden tracked files matched public-repo boundary:", file=sys.stderr)
+              print("\n".join(bad), file=sys.stderr)
+              sys.exit(1)
+          '
+
       - name: Install uv
         uses: astral-sh/setup-uv@v4
         with:
@@ -31,7 +54,7 @@ jobs:
         run: uv python install 3.11
 
       - name: Sync dependencies (frozen lockfile)
-        run: uv sync --frozen --group dev
+        run: uv sync --frozen --group dev --extra hf
 
       - name: Ruff lint
         run: uv run ruff check .
@@ -40,7 +63,7 @@ jobs:
         run: uv run ruff format --check .
 
       - name: Mypy static type check
-        run: uv run mypy src
+        run: uv run mypy src tools/project_kb
 
       - name: Pytest smoke & unit suite
         run: uv run pytest -ra
