@@ -17,7 +17,7 @@ format:
 	$(UV) run ruff format .
 
 typecheck:
-	$(UV) run mypy src tools/project_kb
+	$(UV) run mypy src tools/project_kb tools/training_ops
 
 test:
 	$(UV) run pytest
