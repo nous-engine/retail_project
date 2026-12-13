@@ -10,6 +10,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 import streamlit as st  # noqa: E402
+
 from tools.project_kb.config import (  # noqa: E402
     POV_OPTIONS,
     REPO_ROOT,
@@ -61,14 +62,17 @@ def main() -> None:
         col1, col2 = st.columns(2)
         col1.metric("Indexed Files", retriever.file_count)
         col2.metric("Indexed Chunks", retriever.chunk_count)
-        st.caption(
+        quota_placeholder = st.empty()
+        quota_placeholder.caption(
             f"Session quota: {st.session_state.session_query_count} / {SESSION_RATE_LIMIT} queries"
         )
         st.divider()
         st.info(
             "Public-Safe Project KB: grounded exclusively in Team 29's public repository "
             "documentation, ADRs, and configs. This tool is completely separate from the "
-            "Store-Ops BI application and never accesses private store media or databases."
+            "Store-Ops BI application and never accesses private store media or databases. "
+            "Perspective (PoV) adjusts explanation style only; corpus access scope is "
+            "enforced strictly via frontmatter visibility."
         )
 
     for msg in st.session_state.messages:
@@ -90,10 +94,7 @@ def main() -> None:
         st.markdown(prompt)
 
     if st.session_state.session_query_count >= SESSION_RATE_LIMIT:
-        limit_msg = (
-            f"Session rate limit reached ({SESSION_RATE_LIMIT} queries per session). "
-            "Refresh the page to start a new session."
-        )
+        limit_msg = f"Session query limit reached ({SESSION_RATE_LIMIT} queries)."
         st.session_state.messages.append(
             {"role": "assistant", "content": limit_msg, "abstained": True, "citations": []}
         )
@@ -102,6 +103,9 @@ def main() -> None:
         return
 
     st.session_state.session_query_count += 1
+    quota_placeholder.caption(
+        f"Session quota: {st.session_state.session_query_count} / {SESSION_RATE_LIMIT} queries"
+    )
     with st.chat_message("assistant"):
         with st.spinner("Searching public project docs..."):
             response = engine.ask(prompt, pov=selected_pov)

@@ -32,3 +32,7 @@ reviews:
     - path: "src/inference/**"
       instructions: |
         - Preserve >= 6 GB retail edge GPU VRAM discipline: single-worker GPU mutex, think=False, num_ctx=4096, and 100% GPU residency verification via /api/ps.
+    - path: "tools/project_kb/**"
+      instructions: |
+        - Enforce public-corpus-only grounding and fail-closed frontmatter visibility (malformed or unrecognized visibility defaults to 'internal').
+        - Keep tools/project_kb/requirements.txt isolated from root pyproject.toml and uv.lock for standalone HF Space deployment.

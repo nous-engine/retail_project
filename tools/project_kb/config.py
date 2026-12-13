@@ -69,6 +69,7 @@ def get_gemini_model() -> str:
 
 
 def build_github_url(rel_path: str) -> str:
-    """Build a clickable GitHub blob URL on main for a repository-relative path."""
+    """Build a clickable GitHub blob URL for a repository-relative path."""
     cleaned = rel_path.lstrip("/")
-    return f"{GITHUB_BASE_URL}/{cleaned}"
+    ref = os.getenv("GITHUB_REF_NAME", "").strip() or "main"
+    return f"https://github.com/nous-engine/retail_project/blob/{ref}/{cleaned}"

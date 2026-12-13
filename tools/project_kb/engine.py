@@ -10,6 +10,7 @@ from collections.abc import Sequence
 from datetime import UTC, date, datetime
 
 from pydantic import ValidationError
+
 from tools.project_kb.config import (
     DAILY_REQUEST_CAP,
     MAX_OUTPUT_TOKENS,
@@ -78,7 +79,7 @@ class ProjectKBEngine:
         return "\n\n---\n\n".join(blocks)
 
     @staticmethod
-    def _format_llm_error(exc: Exception) -> str:
+    def _classify_llm_error(exc: Exception) -> tuple[str, str]:
         message = str(exc)
         lowered = message.lower()
         if (
@@ -87,7 +88,7 @@ class ProjectKBEngine:
             or "rate limit" in lowered
             or "quota" in lowered
         ):
-            return "Rate limit hit—wait 15 seconds and retry."
+            return "Rate limit hit—wait 15 seconds and retry.", "rate_limit"
         if (
             "not configured" in lowered
             or "gemini_api_key" in lowered
@@ -98,16 +99,25 @@ class ProjectKBEngine:
         ):
             return (
                 "Gemini API key is missing or unauthorized. "
-                "Verify GEMINI_API_KEY (or GOOGLE_API_KEY) is configured."
+                "Verify GEMINI_API_KEY (or GOOGLE_API_KEY) is configured.",
+                "auth_error",
             )
         if isinstance(exc, (ValidationError, json.JSONDecodeError)) or any(
             token in lowered for token in ("json", "empty response", "truncated", "validation")
         ):
             return (
                 "Model returned an invalid or truncated JSON response. "
-                "Please retry or ask a narrower question."
+                "Please retry or ask a narrower question.",
+                "invalid_response",
             )
-        return f"Gemini API request failed ({type(exc).__name__}). Please retry."
+        return (
+            f"Gemini API request failed ({type(exc).__name__}). Please retry.",
+            f"llm_error:{type(exc).__name__}",
+        )
+
+    @classmethod
+    def _format_llm_error(cls, exc: Exception) -> str:
+        return cls._classify_llm_error(exc)[0]
 
     def _call_llm(self, system_instruction: str, user_prompt: str) -> KBResponse:
         api_key = (
@@ -148,6 +158,11 @@ class ProjectKBEngine:
         top_k: int = 10,
     ) -> KBResponse:
         """Answer a user query grounded strictly in retrieved public documentation."""
+        top_k = max(1, min(top_k, 20))
+        if pov not in POV_PROMPTS:
+            logger.warning("Unknown Project KB PoV %r; falling back to %r.", pov, POV_OPTIONS[0])
+            pov = POV_OPTIONS[0]
+
         ok, error_reason = validate_query(query)
         if not ok:
             return KBResponse(
@@ -178,7 +193,7 @@ class ProjectKBEngine:
                 reason="Daily request cap exceeded.",
             )
 
-        system_instruction = POV_PROMPTS.get(pov, POV_PROMPTS[POV_OPTIONS[0]])
+        system_instruction = POV_PROMPTS[pov]
         context_block = self._format_context(retrieved)
         user_prompt = (
             f"Question: {query.strip()}\n\n"
@@ -193,11 +208,12 @@ class ProjectKBEngine:
             )
         except Exception as exc:
             logger.exception("Project KB LLM call failed")
+            answer_msg, error_category = self._classify_llm_error(exc)
             return KBResponse(
-                answer=self._format_llm_error(exc),
+                answer=answer_msg,
                 citations=[],
                 abstained=True,
-                reason=str(exc),
+                reason=error_category,
             )
 
         return verify_and_sanitize(raw_resp, retrieved)

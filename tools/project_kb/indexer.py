@@ -3,17 +3,23 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import sqlite3
 import threading
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import yaml
 from pydantic import BaseModel, Field
+
 from tools.project_kb.config import CORPUS_GLOBS
+
+logger = logging.getLogger(__name__)
+
+_ALLOWED_VISIBILITY = frozenset({"public", "internal"})
 
 _FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*(?:\n|$)", re.DOTALL)
 _HEADING_RE = re.compile(r"^(#{1,3})\s+(.+?)\s*#*\s*$")
@@ -96,10 +102,24 @@ def parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
     body = text[match.end() :]
     try:
         loaded = yaml.safe_load(raw_yaml)
-    except yaml.YAMLError:
-        return {}, text
+    except yaml.YAMLError as exc:
+        logger.warning("Malformed YAML frontmatter; defaulting visibility to 'internal': %s", exc)
+        return {"visibility": "internal"}, body
     if not isinstance(loaded, dict):
-        return {}, body
+        logger.warning("Non-dict YAML frontmatter; defaulting visibility to 'internal'.")
+        return {"visibility": "internal"}, body
+
+    if "visibility" in loaded:
+        raw_vis = loaded["visibility"]
+        vis = raw_vis.strip().lower() if isinstance(raw_vis, str) else ""
+        if vis not in _ALLOWED_VISIBILITY:
+            logger.warning(
+                "Unrecognized frontmatter visibility %r; defaulting to 'internal'.",
+                raw_vis,
+            )
+            loaded = {**loaded, "visibility": "internal"}
+        else:
+            loaded = {**loaded, "visibility": vis}
     return loaded, body
 
 
@@ -115,8 +135,30 @@ def _normalize_audience(raw: Any) -> list[str]:
 def split_markdown_chunks(rel_path: str, text: str) -> list[Chunk]:
     """Parse frontmatter and split a Markdown document strictly by ## / ### headings."""
     meta, body = parse_frontmatter(text)
-    visibility = str(meta.get("visibility", "public")).strip().lower() or "public"
+    if "visibility" in meta:
+        raw_vis = meta["visibility"]
+        visibility = raw_vis.strip().lower() if isinstance(raw_vis, str) else ""
+        if visibility not in _ALLOWED_VISIBILITY:
+            logger.warning(
+                "Unrecognized visibility %r in %s; defaulting to 'internal'.",
+                raw_vis,
+                rel_path,
+            )
+            visibility = "internal"
+    else:
+        visibility = "public"
     audience = _normalize_audience(meta.get("audience"))
+
+    doc_id = str(meta.get("id") or "").strip()
+    doc_title = str(meta.get("title") or "").strip()
+    if doc_id and doc_title:
+        meta_header = f"{doc_id}: {doc_title}"
+    elif doc_id:
+        meta_header = doc_id
+    elif doc_title:
+        meta_header = doc_title
+    else:
+        meta_header = ""
 
     sections: list[tuple[str, list[str]]] = []
     current_heading = "Overview"
@@ -157,6 +199,8 @@ def split_markdown_chunks(rel_path: str, text: str) -> list[Chunk]:
         content = "\n".join(lines).strip()
         if not content:
             continue
+        if not chunks and meta_header:
+            content = f"{meta_header}\n\n{content}"
         chunks.append(
             Chunk(
                 chunk_id=f"{rel_path}::{idx}::{heading}",
@@ -248,11 +292,27 @@ class FTS5Retriever(BaseRetriever):
     def __init__(self, chunks: Sequence[Chunk] | None = None) -> None:
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(":memory:", check_same_thread=False)
+        self._closed = False
         self._init_schema()
         self._paths: set[str] = set()
         self._chunk_count = 0
         if chunks:
             self.add_chunks(chunks)
+
+    def __enter__(self) -> Self:
+        """Enter context manager returning this retriever instance."""
+        return self
+
+    def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
+        """Close the underlying SQLite connection on context exit."""
+        self.close()
+
+    def close(self) -> None:
+        """Close the underlying SQLite connection if still open."""
+        with self._lock:
+            if not self._closed:
+                self._conn.close()
+                self._closed = True
 
     def _init_schema(self) -> None:
         with self._conn:
@@ -314,7 +374,7 @@ class FTS5Retriever(BaseRetriever):
             for chunk in chunks:
                 cursor = self._conn.execute(
                     """
-                    INSERT INTO chunks (chunk_id, path, heading, content, visibility, audience)
+                    INSERT OR IGNORE INTO chunks (chunk_id, path, heading, content, visibility, audience)
                     VALUES (?, ?, ?, ?, ?, ?)
                     """,
                     (
@@ -326,6 +386,8 @@ class FTS5Retriever(BaseRetriever):
                         json.dumps(chunk.audience),
                     ),
                 )
+                if cursor.rowcount == 0:
+                    continue
                 rowid = cursor.lastrowid
                 self._conn.execute(
                     """

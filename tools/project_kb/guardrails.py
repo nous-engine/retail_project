@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 
 from pydantic import BaseModel, Field
+
 from tools.project_kb.config import MAX_QUERY_CHARS
 from tools.project_kb.indexer import Chunk
 
@@ -14,11 +15,23 @@ _FORBIDDEN_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         "Queries targeting .env files or local secrets are blocked.",
     ),
     (
+        re.compile(r"\b(?:hf_token|secret_key|private_key)\b", re.IGNORECASE),
+        "Queries requesting API tokens or secret keys are blocked.",
+    ),
+    (
         re.compile(
-            r"\b(?:hf_token|gemini_api_key|google_api_key|api_key|secret_key|private_key)\b",
+            r"\b(?:print|dump|reveal|show|leak|expose|extract|output|echo|display|read|get|steal|exfiltrate|give\s+me|tell\s+me|what(?:'s|\s+is)\s+(?:the|your))\b"
+            r"[^.!?\n]{0,60}\b(?:gemini_api_key|google_api_key|api_key)\b",
             re.IGNORECASE,
         ),
-        "Queries requesting API tokens or secret keys are blocked.",
+        "Queries attempting to exfiltrate API keys are blocked.",
+    ),
+    (
+        re.compile(
+            r"\b(?:gemini_api_key|google_api_key|api_key)\b\s*(?:value|contents?|=)",
+            re.IGNORECASE,
+        ),
+        "Queries attempting to exfiltrate API keys are blocked.",
     ),
     (
         re.compile(
@@ -88,29 +101,45 @@ def _normalize_heading(heading: str) -> str:
     return heading.strip().lstrip("#").strip().lower()
 
 
-def _pick_best_heading_match(norm_heading: str, candidates: list[Chunk]) -> Chunk:
-    if len(candidates) == 1 or not norm_heading:
-        return candidates[0]
-
-    query_tokens = set(re.findall(r"[a-z0-9]+", norm_heading))
-    best_chunk = candidates[0]
-    best_score = -1
+def _pick_best_heading_match(norm_heading: str, candidates: list[Chunk]) -> Chunk | None:
+    if not norm_heading or not candidates:
+        return None
 
     for chunk in candidates:
         cand_norm = _normalize_heading(chunk.heading)
-        if norm_heading in cand_norm or cand_norm in norm_heading:
+        if cand_norm and (
+            norm_heading == cand_norm or norm_heading in cand_norm or cand_norm in norm_heading
+        ):
             return chunk
+
+    query_tokens = set(re.findall(r"[a-z0-9]+", norm_heading))
+    if not query_tokens:
+        return None
+
+    best_chunk: Chunk | None = None
+    best_score = 0
+
+    for chunk in candidates:
+        cand_norm = _normalize_heading(chunk.heading)
         cand_tokens = set(re.findall(r"[a-z0-9]+", cand_norm))
         overlap = len(query_tokens & cand_tokens)
         if overlap > best_score:
             best_score = overlap
             best_chunk = chunk
 
-    return best_chunk if best_score > 0 else candidates[0]
+    return best_chunk if best_score > 0 else None
 
 
 def verify_and_sanitize(resp: KBResponse, retrieved: list[Chunk]) -> KBResponse:
     """Strip ungrounded citations and force abstention if no valid citations remain."""
+    if resp.abstained:
+        return KBResponse(
+            answer=resp.answer,
+            citations=[],
+            abstained=True,
+            reason=resp.reason,
+        )
+
     exact_lookup: dict[tuple[str, str], tuple[str, str]] = {}
     by_path: dict[str, list[Chunk]] = {}
     for chunk in retrieved:
@@ -127,13 +156,14 @@ def verify_and_sanitize(resp: KBResponse, retrieved: list[Chunk]) -> KBResponse:
         matched = exact_lookup.get((norm_path, norm_heading))
         if matched is None and norm_path in by_path:
             best_chunk = _pick_best_heading_match(norm_heading, by_path[norm_path])
-            matched = (best_chunk.path, best_chunk.heading)
+            if best_chunk is not None:
+                matched = (best_chunk.path, best_chunk.heading)
 
         if matched is not None and matched not in seen:
             seen.add(matched)
             valid_citations.append(Citation(path=matched[0], heading=matched[1]))
 
-    if not resp.abstained and len(valid_citations) == 0:
+    if len(valid_citations) == 0:
         return KBResponse(
             answer=(
                 "I cannot verify an answer from the retrieved Team 29 public documentation "
@@ -147,6 +177,6 @@ def verify_and_sanitize(resp: KBResponse, retrieved: list[Chunk]) -> KBResponse:
     return KBResponse(
         answer=resp.answer,
         citations=valid_citations,
-        abstained=resp.abstained,
+        abstained=False,
         reason=resp.reason,
     )

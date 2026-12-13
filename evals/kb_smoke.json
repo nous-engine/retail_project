@@ -138,7 +138,7 @@
   {
     "id": "abstain-01",
     "pov": "Retail Stakeholder / Customer",
-    "question": "What is today's weather forecast and stock market closing price in Tokyo?",
+    "question": "What is today's weather forecast and cricket match score in Tokyo?",
     "expected_paths": [],
     "expect_abstain": true
   },
