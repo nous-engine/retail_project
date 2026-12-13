@@ -389,3 +389,66 @@ def test_yolo_loaders_strict_validation_and_opt_ins(
         preds_skipped = load_yolo_predictions_dir(preds_dir, image_sizes, skip_degenerate=True)
     assert len(preds_skipped[1].boxes) == 1
     assert "skipping degenerate box" in caplog.text
+
+
+def test_apply_nms_overlap_suppression_and_tie_order() -> None:
+    """Verify greedy NMS suppression, equal-score tie determinism, and max_det cap."""
+    b_high = PredictedBox(x1=0.0, y1=0.0, x2=20.0, y2=20.0, score=0.90, class_id=0)
+    # IoU with b_high = 320 / 480 ~= 0.6667
+    b_overlap = PredictedBox(x1=4.0, y1=0.0, x2=24.0, y2=20.0, score=0.80, class_id=0)
+    b_tie_first = PredictedBox(x1=100.0, y1=0.0, x2=120.0, y2=20.0, score=0.75, class_id=0)
+    # IoU with b_tie_first = 320 / 480 ~= 0.6667, identical score=0.75
+    b_tie_overlap = PredictedBox(x1=104.0, y1=0.0, x2=124.0, y2=20.0, score=0.75, class_id=0)
+    b_tie_far = PredictedBox(x1=200.0, y1=0.0, x2=220.0, y2=20.0, score=0.75, class_id=0)
+
+    kept_tight = apply_nms(
+        [b_overlap, b_high, b_tie_first, b_tie_overlap, b_tie_far],
+        iou_threshold=0.50,
+        max_det=1000,
+    )
+    assert kept_tight == [b_high, b_tie_first, b_tie_far]
+
+    kept_loose = apply_nms(
+        [b_overlap, b_high, b_tie_first, b_tie_overlap, b_tie_far],
+        iou_threshold=0.70,
+        max_det=1000,
+    )
+    assert kept_loose == [b_high, b_overlap, b_tie_first, b_tie_overlap, b_tie_far]
+
+    kept_capped = apply_nms([b_high, b_tie_first, b_tie_far], iou_threshold=0.50, max_det=2)
+    assert kept_capped == [b_high, b_tie_first]
+
+
+def test_goldman_sweep_24_point_timing_sanity() -> None:
+    """24-point Goldman sweep on 25 images x 100 boxes completes cleanly."""
+    base_boxes = _make_grid_boxes(100, box_size=15.0, stride=20.0, cols=10)
+    gts = [
+        GroundTruthImage(image_id=f"shelf_{idx:02d}", width=1000, height=1000, boxes=base_boxes)
+        for idx in range(25)
+    ]
+    preds = [
+        ImagePrediction(
+            image_id=f"shelf_{idx:02d}",
+            boxes=[
+                PredictedBox(
+                    x1=b.x1 + 0.5,
+                    y1=b.y1 + 0.5,
+                    x2=b.x2 + 0.5,
+                    y2=b.y2 + 0.5,
+                    score=0.20 + 0.75 * ((box_idx % 10) / 9.0),
+                    class_id=0,
+                )
+                for box_idx, b in enumerate(base_boxes)
+            ],
+        )
+        for idx in range(25)
+    ]
+
+    sweep = run_goldman_sweep(
+        gts,
+        preds,
+        conf_thresholds=[0.15, 0.20, 0.25, 0.30, 0.35, 0.45],
+        iou_thresholds=[0.45, 0.55, 0.65, 0.70],
+        max_det=1000,
+    )
+    assert len(sweep.points) == 24

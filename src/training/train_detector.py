@@ -24,10 +24,13 @@ from PIL import Image
 
 from src.data.hf_registry import push_artifact
 from src.evaluation.detection_eval import (
+    DetectionMetrics,
     EvalManifest,
     GroundTruthImage,
     ImagePrediction,
+    PerImageCountRecord,
     PredictedBox,
+    SweepResult,
     evaluate_detections,
     load_yolo_labels_dir,
     load_yolo_predictions_dir,
@@ -42,7 +45,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_COMMIT_SHA_RE = re.compile(r"([0-9a-f]{40})")
+_COMMIT_SHA_RE = re.compile(r"(?:^|/)([0-9a-f]{40})(?:$|[/?#])")
 _END2END_MAX_DET = 300
 _DEFAULT_SPLITS_CSV = Path(__file__).resolve().parents[2] / "data" / "manifests" / "splits.csv"
 
@@ -91,6 +94,7 @@ class DetectorBackend(Protocol):
 
 def seed_everything(seed: int) -> None:
     """Deterministically seed Python, NumPy, and PyTorch (if installed)."""
+    # Note: PYTHONHASHSEED affects child processes spawned after this call.
     os.environ["PYTHONHASHSEED"] = str(seed)
     random.seed(seed)
     np.random.seed(seed)
@@ -102,6 +106,7 @@ def seed_everything(seed: int) -> None:
             torch.cuda.manual_seed_all(seed)
         torch.backends.cudnn.deterministic = True
         torch.backends.cudnn.benchmark = False
+        torch.use_deterministic_algorithms(True, warn_only=True)
     except ImportError:
         logger.debug("torch not installed; skipping torch deterministic seeding")
 
@@ -127,26 +132,66 @@ def compute_split_manifest_sha256(
     ground_truths: Sequence[GroundTruthImage],
     *,
     split: str | None = None,
+    dataset_name: str = "sku110k",
     splits_csv_path: Path | None = None,
 ) -> str:
     """Compute SHA-256 fingerprint of the dataset split manifest or labels."""
     splits_csv = splits_csv_path if splits_csv_path is not None else _DEFAULT_SPLITS_CSV
-    if splits_csv.is_file():
-        if split is not None:
-            with splits_csv.open("r", encoding="utf-8", newline="") as fh:
-                reader = csv.DictReader(fh)
-                for row in reader:
-                    if row.get("split") == split:
-                        split_sha = (row.get("split_sha256") or "").strip()
-                        if split_sha:
-                            return split_sha
-        return hashlib.sha256(splits_csv.read_bytes()).hexdigest()
+    if splits_csv.is_file() and split is not None:
+        matched_row: dict[str, str] | None = None
+        with splits_csv.open("r", encoding="utf-8", newline="") as fh:
+            reader = csv.DictReader(fh)
+            for row in reader:
+                if (row.get("split") or "").strip() != split:
+                    continue
+                if "dataset" in row and (row.get("dataset") or "").strip() != dataset_name:
+                    continue
+                matched_row = row
+                break
+
+        if matched_row is None:
+            logger.warning(
+                "Split %r not found in %s; falling back to content SHA-256.",
+                split,
+                splits_csv,
+            )
+        else:
+            split_sha = (matched_row.get("split_sha256") or "").strip()
+            raw_count = (matched_row.get("image_count") or "").strip()
+            count_matches = True
+            if raw_count:
+                try:
+                    expected_count = int(raw_count)
+                except ValueError:
+                    logger.warning(
+                        "Invalid image_count %r for split %r in %s; falling back to content SHA-256.",
+                        raw_count,
+                        split,
+                        splits_csv,
+                    )
+                    count_matches = False
+                else:
+                    if len(ground_truths) != expected_count:
+                        logger.warning(
+                            "Mounted split %r has %d image(s) vs %d in %s; falling back to content SHA-256.",
+                            split,
+                            len(ground_truths),
+                            expected_count,
+                            splits_csv,
+                        )
+                        count_matches = False
+
+            if count_matches and split_sha:
+                return split_sha
 
     digest = hashlib.sha256()
     if data_yaml.is_file():
         digest.update(data_yaml.read_bytes())
     for gt in sorted(ground_truths, key=lambda item: item.image_id):
-        digest.update(f"{gt.image_id}:{gt.width}x{gt.height}:{len(gt.boxes)}\n".encode())
+        sorted_boxes = sorted(
+            (round(b.x1, 6), round(b.y1, 6), round(b.x2, 6), round(b.y2, 6)) for b in gt.boxes
+        )
+        digest.update(f"{gt.image_id}:{gt.width}x{gt.height}:{sorted_boxes}\n".encode())
     return digest.hexdigest()
 
 
@@ -220,6 +265,7 @@ class UltralyticsBackend:
         }
         if nms_mode == "nms_auto":
             base["nms"] = None
+            base["iou"] = 0.90
             base["max_det"] = config.ultralytics.max_det
         elif nms_mode == "end2end_no_nms":
             base["nms"] = False
@@ -263,9 +309,7 @@ class UltralyticsBackend:
             "name": config.run_id,
             "exist_ok": True,
         }
-        if config.ultralytics.save_unfused:
-            train_kwargs["fuse"] = False
-
+        # Ultralytics saves .pt checkpoints unfused; model.fuse() is never called prior to eval.
         model.train(**train_kwargs)
 
         run_dir = output_dir / config.run_id
@@ -374,9 +418,7 @@ class DFineBackend:
             "--seed",
             str(config.seed),
         ]
-        if config.dfine.lr is not None and not any(
-            "optimizer.lr" in arg for arg in config.dfine.extra_args
-        ):
+        if not any("optimizer.lr" in arg for arg in config.dfine.extra_args):
             cmd.extend(["-u", f"optimizer.lr={config.dfine.lr}"])
         cmd.extend(config.dfine.extra_args)
         if config.dfine.weights_path:
@@ -398,7 +440,10 @@ class DFineBackend:
         *,
         nms_mode: NmsMode = "nms_auto",
     ) -> list[ImagePrediction]:
-        """Invoke D-FINE inference subprocess exporting YOLO prediction files."""
+        """Invoke D-FINE inference subprocess exporting YOLO prediction files.
+
+        Note: exact upstream Peterande/D-FINE CLI verification occurs in CP2-2 (#18).
+        """
         del nms_mode
         repo_path = self._validate_repo(config)
         infer_script = repo_path / config.dfine.infer_script
@@ -588,24 +633,26 @@ def run_training_pipeline(
         loaded_gts = list(ground_truths)
         image_paths = {gt.image_id: Path(f"{gt.image_id}.jpg") for gt in loaded_gts}
 
-    split_sha = compute_split_manifest_sha256(data_yaml, loaded_gts, split=config.split)
+    split_sha = compute_split_manifest_sha256(
+        data_yaml,
+        loaded_gts,
+        split=config.split,
+        dataset_name=config.dataset_name,
+    )
     git_sha = get_git_sha()
     artifacts = active_backend.train(config, data_yaml, output_dir)
 
-    hf_weight_ref: str | None = None
-    if push_hf and config.hf_hub.push_weights:
-        remote_weight = f"{config.hf_hub.remote_dir.rstrip('/')}/{config.run_id}/{artifacts.checkpoint_path.name}"
-        commit_url = push_artifact(
-            local_path=artifacts.checkpoint_path,
-            path_in_repo=remote_weight,
-            commit_message=f"feat({config.experiment_id.lower()}): upload {config.run_id} weights",
-            repo_id=config.hf_hub.repo_id,
-        )
-        commit_sha = _extract_commit_sha(commit_url)
-        hf_weight_ref = f"{config.hf_hub.repo_id}@{commit_sha}:{remote_weight}"
-
     resolved_modes = _resolve_eval_modes_and_sweeps(config)
-    manifests: list[EvalManifest] = []
+    evaluated_modes: list[
+        tuple[
+            _ResolvedEvalMode,
+            int,
+            int,
+            SweepResult,
+            DetectionMetrics,
+            list[PerImageCountRecord],
+        ]
+    ] = []
 
     for resolved in resolved_modes:
         predictions = active_backend.predict(
@@ -616,9 +663,12 @@ def run_training_pipeline(
         )
         effective_max_det = resolved.max_det
         truncated_gt_images = sum(1 for gt in loaded_gts if len(gt.boxes) > effective_max_det)
+        pred_hit_max_det_cap_images = sum(
+            1 for pred in predictions if len(pred.boxes) >= effective_max_det
+        )
         if truncated_gt_images > 0:
             logger.warning(
-                "Mode %s uses max_det=%d, which truncates %d GT shelf image(s) with >%d items",
+                "Mode %s prediction cap (max_det=%d) binds on %d shelf image(s) with >%d GT items",
                 resolved.mode_name,
                 effective_max_det,
                 truncated_gt_images,
@@ -639,7 +689,38 @@ def run_training_pipeline(
             iou_threshold=resolved.headline_iou,
             max_det=effective_max_det,
         )
+        evaluated_modes.append(
+            (
+                resolved,
+                truncated_gt_images,
+                pred_hit_max_det_cap_images,
+                sweep,
+                headline_metrics,
+                count_records,
+            )
+        )
 
+    hf_weight_ref: str | None = None
+    if push_hf and config.hf_hub.push_weights:
+        remote_weight = f"{config.hf_hub.remote_dir.rstrip('/')}/{config.run_id}/{artifacts.checkpoint_path.name}"
+        commit_url = push_artifact(
+            local_path=artifacts.checkpoint_path,
+            path_in_repo=remote_weight,
+            commit_message=f"feat({config.experiment_id.lower()}): upload {config.run_id} weights",
+            repo_id=config.hf_hub.repo_id,
+        )
+        commit_sha = _extract_commit_sha(commit_url)
+        hf_weight_ref = f"{config.hf_hub.repo_id}@{commit_sha}:{remote_weight}"
+
+    manifests: list[EvalManifest] = []
+    for (
+        resolved,
+        truncated_gt_images,
+        pred_hit_max_det_cap_images,
+        sweep,
+        headline_metrics,
+        count_records,
+    ) in evaluated_modes:
         run_id = (
             config.run_id if len(resolved_modes) == 1 else f"{config.run_id}_{resolved.mode_name}"
         )
@@ -663,9 +744,10 @@ def run_training_pipeline(
                 "nms_mode": resolved.mode_name,
                 "headline_conf": config.eval_sweep.headline_conf,
                 "headline_iou": resolved.headline_iou,
-                "max_det": effective_max_det,
-                "max_det_comparable_to_1000": effective_max_det >= 1000,
+                "max_det": resolved.max_det,
+                "max_det_comparable_to_1000": resolved.max_det >= 1000,
                 "max_det_cap_truncation_images": truncated_gt_images,
+                "pred_hit_max_det_cap_images": pred_hit_max_det_cap_images,
                 "save_unfused": config.ultralytics.save_unfused
                 if config.backend == "ultralytics"
                 else False,

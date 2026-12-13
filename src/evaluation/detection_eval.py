@@ -13,6 +13,7 @@ import math
 import os
 import tempfile
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
@@ -314,6 +315,19 @@ def _compute_count_metrics(records: Sequence[PerImageCountRecord]) -> CountMetri
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _PreparedImageEval:
+    """Precomputed NMS and IoU matrices for one image at a fixed (iou_threshold, max_det)."""
+
+    image_id: str
+    gt_count: int
+    stratum: Literal["lt_150", "150_300", "gt_300"]
+    gt_areas: NDArray[np.float64]
+    post_nms_scores: NDArray[np.float64]
+    post_nms_areas: NDArray[np.float64]
+    post_nms_iou_mat: NDArray[np.float64]
+
+
 def _compute_coco_ap_for_range(
     image_data: Sequence[
         tuple[
@@ -346,42 +360,34 @@ def _compute_coco_ap_for_range(
             if n_pred == 0:
                 continue
 
+            n_gt = gt_areas.shape[0]
             gt_ignore = (gt_areas < min_area) | (gt_areas >= max_area)
-            # Evaluate non-ignored GTs before ignored GTs (COCO evaluateImg convention)
-            gt_order = np.argsort(gt_ignore.astype(np.int8), kind="stable")
-            gt_matched = np.zeros(gt_areas.shape[0], dtype=bool)
+            gt_matched = np.zeros(n_gt, dtype=bool)
 
             for p_idx in range(n_pred):
                 score = float(pred_scores[p_idx])
-                best_iou = iou_thr - 1e-12
-                best_gt = -1
-                best_is_ignored = False
-
-                if gt_areas.shape[0] > 0:
-                    ious_p = iou_mat[p_idx]
-                    for g_idx_np in gt_order:
-                        g_idx = int(g_idx_np)
-                        if gt_matched[g_idx]:
+                if n_gt > 0:
+                    iou_row = iou_mat[p_idx]
+                    non_ign_mask = (~gt_matched) & (~gt_ignore)
+                    if np.any(non_ign_mask):
+                        masked_non_ign = np.where(non_ign_mask, iou_row, -1.0)
+                        best_gt = int(np.argmax(masked_non_ign))
+                        if float(masked_non_ign[best_gt]) >= iou_thr:
+                            gt_matched[best_gt] = True
+                            scored_matches.append((score, 1))
                             continue
-                        # Once we enter ignored GTs, keep an existing non-ignored match
-                        g_ign = bool(gt_ignore[g_idx])
-                        if best_gt != -1 and not best_is_ignored and g_ign:
-                            break
-                        iou_val = float(ious_p[g_idx])
-                        if iou_val >= iou_thr and iou_val > best_iou:
-                            best_iou = iou_val
-                            best_gt = g_idx
-                            best_is_ignored = g_ign
 
-                if best_gt != -1:
-                    gt_matched[best_gt] = True
-                    if not best_is_ignored:
-                        scored_matches.append((score, 1))
-                    # Matched to an out-of-range (ignored) GT -> ignored prediction
-                else:
-                    p_area = float(pred_areas[p_idx])
-                    if min_area <= p_area < max_area:
-                        scored_matches.append((score, 0))
+                    ign_mask = (~gt_matched) & gt_ignore
+                    if np.any(ign_mask):
+                        masked_ign = np.where(ign_mask, iou_row, -1.0)
+                        best_ign_gt = int(np.argmax(masked_ign))
+                        if float(masked_ign[best_ign_gt]) >= iou_thr:
+                            gt_matched[best_ign_gt] = True
+                            continue
+
+                p_area = float(pred_areas[p_idx])
+                if min_area <= p_area < max_area:
+                    scored_matches.append((score, 0))
 
         if not scored_matches:
             aps.append(0.0)
@@ -436,14 +442,12 @@ def _compute_operating_point_pr_at_iou50(
         matched_gt = np.zeros(n_gt, dtype=bool)
         tp_img = 0
         for p_idx in range(n_pred):
-            ious = iou_mat[p_idx]
-            best_gt = -1
-            best_iou = 0.50 - 1e-12
-            for g_idx in range(n_gt):
-                if not matched_gt[g_idx] and ious[g_idx] >= 0.50 and ious[g_idx] > best_iou:
-                    best_iou = float(ious[g_idx])
-                    best_gt = g_idx
-            if best_gt != -1:
+            unmatched = ~matched_gt
+            if not np.any(unmatched):
+                break
+            masked_ious = np.where(unmatched, iou_mat[p_idx], -1.0)
+            best_gt = int(np.argmax(masked_ious))
+            if float(masked_ious[best_gt]) >= 0.50:
                 matched_gt[best_gt] = True
                 tp_img += 1
         tp_total += tp_img
@@ -453,6 +457,146 @@ def _compute_operating_point_pr_at_iou50(
     precision = float(tp_total / total_preds) if total_preds > 0 else 0.0
     recall = float(tp_total / gt_total) if gt_total > 0 else 0.0
     return precision, recall
+
+
+def _validate_gt_and_preds(
+    ground_truths: Sequence[GroundTruthImage],
+    predictions: Sequence[ImagePrediction],
+) -> dict[str, ImagePrediction]:
+    gt_by_id: dict[str, GroundTruthImage] = {}
+    for gt in ground_truths:
+        if gt.image_id in gt_by_id:
+            raise ValueError(f"Duplicate ground-truth image_id: {gt.image_id!r}")
+        gt_by_id[gt.image_id] = gt
+
+    pred_by_id: dict[str, ImagePrediction] = {}
+    for pred in predictions:
+        if pred.image_id in pred_by_id:
+            raise ValueError(f"Duplicate prediction image_id: {pred.image_id!r}")
+        if pred.image_id not in gt_by_id:
+            raise ValueError(f"Unknown prediction image_id not in ground_truths: {pred.image_id!r}")
+        pred_by_id[pred.image_id] = pred
+    return pred_by_id
+
+
+def _prepare_iou_eval_data(
+    ground_truths: Sequence[GroundTruthImage],
+    pred_by_id: Mapping[str, ImagePrediction],
+    *,
+    iou_threshold: float | None,
+    max_det: int,
+) -> list[_PreparedImageEval]:
+    prepared: list[_PreparedImageEval] = []
+    for gt in ground_truths:
+        raw_preds = pred_by_id[gt.image_id].boxes if gt.image_id in pred_by_id else []
+        if iou_threshold is not None:
+            post_nms_preds = apply_nms(raw_preds, iou_threshold=iou_threshold, max_det=max_det)
+        else:
+            post_nms_preds = sorted(raw_preds, key=lambda b: -b.score)[:max_det]
+
+        gt_count = len(gt.boxes)
+        gt_arr = _boxes_to_array(gt.boxes)
+        post_nms_arr = _boxes_to_array(post_nms_preds)
+        prepared.append(
+            _PreparedImageEval(
+                image_id=gt.image_id,
+                gt_count=gt_count,
+                stratum=_classify_density_stratum(gt_count),
+                gt_areas=np.asarray([b.area for b in gt.boxes], dtype=np.float64),
+                post_nms_scores=np.asarray([b.score for b in post_nms_preds], dtype=np.float64),
+                post_nms_areas=np.asarray([b.area for b in post_nms_preds], dtype=np.float64),
+                post_nms_iou_mat=compute_iou_matrix(post_nms_arr, gt_arr),
+            )
+        )
+    return prepared
+
+
+def _compute_coco_ap_metrics(
+    prepared_images: Sequence[_PreparedImageEval],
+) -> tuple[float, float, float | None, float | None, float | None]:
+    ap_image_eval_data = [
+        (img.gt_areas, img.post_nms_scores, img.post_nms_areas, img.post_nms_iou_mat)
+        for img in prepared_images
+    ]
+    map50_opt = _compute_coco_ap_for_range(ap_image_eval_data, (0.50,), 0.0, float("inf"))
+    map50_95_opt = _compute_coco_ap_for_range(
+        ap_image_eval_data, COCO_IOU_THRESHOLDS, 0.0, float("inf")
+    )
+    ap_small = _compute_coco_ap_for_range(
+        ap_image_eval_data, COCO_IOU_THRESHOLDS, 0.0, SMALL_MAX_AREA
+    )
+    ap_medium = _compute_coco_ap_for_range(
+        ap_image_eval_data, COCO_IOU_THRESHOLDS, SMALL_MAX_AREA, MEDIUM_MAX_AREA
+    )
+    ap_large = _compute_coco_ap_for_range(
+        ap_image_eval_data, COCO_IOU_THRESHOLDS, MEDIUM_MAX_AREA, float("inf")
+    )
+    return (
+        0.0 if map50_opt is None else map50_opt,
+        0.0 if map50_95_opt is None else map50_95_opt,
+        ap_small,
+        ap_medium,
+        ap_large,
+    )
+
+
+def _evaluate_at_conf(
+    prepared_images: Sequence[_PreparedImageEval],
+    coco_aps: tuple[float, float, float | None, float | None, float | None],
+    *,
+    conf_threshold: float,
+) -> tuple[DetectionMetrics, list[PerImageCountRecord]]:
+    count_records: list[PerImageCountRecord] = []
+    op_image_eval_data: list[
+        tuple[
+            NDArray[np.float64],
+            NDArray[np.float64],
+            NDArray[np.float64],
+            NDArray[np.float64],
+        ]
+    ] = []
+
+    for img in prepared_images:
+        keep_mask = img.post_nms_scores >= conf_threshold
+        pred_count = int(np.sum(keep_mask))
+        count_records.append(
+            PerImageCountRecord(
+                image_id=img.image_id,
+                gt_count=img.gt_count,
+                pred_count=pred_count,
+                residual=pred_count - img.gt_count,
+                stratum=img.stratum,
+            )
+        )
+        op_image_eval_data.append(
+            (
+                img.gt_areas,
+                img.post_nms_scores[keep_mask],
+                img.post_nms_areas[keep_mask],
+                img.post_nms_iou_mat[keep_mask],
+            )
+        )
+
+    precision_at_conf, recall_at_conf = _compute_operating_point_pr_at_iou50(op_image_eval_data)
+    overall_count = _compute_count_metrics(count_records)
+    strata_metrics: dict[str, CountMetrics] = {
+        key: _compute_count_metrics([r for r in count_records if r.stratum == key])
+        for key in STRATUM_KEYS
+    }
+
+    map50, map50_95, ap_small, ap_medium, ap_large = coco_aps
+    metrics = DetectionMetrics(
+        map50=map50,
+        map50_95=map50_95,
+        ap_small=ap_small,
+        ap_medium=ap_medium,
+        ap_large=ap_large,
+        precision_at_conf=precision_at_conf,
+        recall_at_conf=recall_at_conf,
+        count=overall_count,
+        strata=strata_metrics,
+    )
+    return metrics, count_records
 
 
 def evaluate_detections(
@@ -471,111 +615,15 @@ def evaluate_detections(
     if max_det < 1:
         raise ValueError(f"max_det must be >= 1, got {max_det}")
 
-    gt_by_id: dict[str, GroundTruthImage] = {}
-    for gt in ground_truths:
-        if gt.image_id in gt_by_id:
-            raise ValueError(f"Duplicate ground-truth image_id: {gt.image_id!r}")
-        gt_by_id[gt.image_id] = gt
-
-    pred_by_id: dict[str, ImagePrediction] = {}
-    for pred in predictions:
-        if pred.image_id in pred_by_id:
-            raise ValueError(f"Duplicate prediction image_id: {pred.image_id!r}")
-        if pred.image_id not in gt_by_id:
-            raise ValueError(f"Unknown prediction image_id not in ground_truths: {pred.image_id!r}")
-        pred_by_id[pred.image_id] = pred
-
-    count_records: list[PerImageCountRecord] = []
-    ap_image_eval_data: list[
-        tuple[
-            NDArray[np.float64],
-            NDArray[np.float64],
-            NDArray[np.float64],
-            NDArray[np.float64],
-        ]
-    ] = []
-    op_image_eval_data: list[
-        tuple[
-            NDArray[np.float64],
-            NDArray[np.float64],
-            NDArray[np.float64],
-            NDArray[np.float64],
-        ]
-    ] = []
-
-    for gt in ground_truths:
-        raw_preds = pred_by_id[gt.image_id].boxes if gt.image_id in pred_by_id else []
-        if iou_threshold is not None:
-            post_nms_preds = apply_nms(raw_preds, iou_threshold=iou_threshold, max_det=max_det)
-        else:
-            post_nms_preds = sorted(raw_preds, key=lambda b: -b.score)[:max_det]
-
-        op_preds = [b for b in post_nms_preds if b.score >= conf_threshold]
-
-        gt_count = len(gt.boxes)
-        pred_count = len(op_preds)
-        stratum = _classify_density_stratum(gt_count)
-        count_records.append(
-            PerImageCountRecord(
-                image_id=gt.image_id,
-                gt_count=gt_count,
-                pred_count=pred_count,
-                residual=pred_count - gt_count,
-                stratum=stratum,
-            )
-        )
-
-        gt_arr = _boxes_to_array(gt.boxes)
-        post_nms_arr = _boxes_to_array(post_nms_preds)
-        gt_areas = np.asarray([b.area for b in gt.boxes], dtype=np.float64)
-        post_nms_areas = np.asarray([b.area for b in post_nms_preds], dtype=np.float64)
-        post_nms_scores = np.asarray([b.score for b in post_nms_preds], dtype=np.float64)
-        post_nms_iou_mat = compute_iou_matrix(post_nms_arr, gt_arr)
-        ap_image_eval_data.append((gt_areas, post_nms_scores, post_nms_areas, post_nms_iou_mat))
-
-        keep_mask = post_nms_scores >= conf_threshold
-        op_image_eval_data.append(
-            (
-                gt_areas,
-                post_nms_scores[keep_mask],
-                post_nms_areas[keep_mask],
-                post_nms_iou_mat[keep_mask],
-            )
-        )
-
-    map50_opt = _compute_coco_ap_for_range(ap_image_eval_data, (0.50,), 0.0, float("inf"))
-    map50_95_opt = _compute_coco_ap_for_range(
-        ap_image_eval_data, COCO_IOU_THRESHOLDS, 0.0, float("inf")
+    pred_by_id = _validate_gt_and_preds(ground_truths, predictions)
+    prepared = _prepare_iou_eval_data(
+        ground_truths,
+        pred_by_id,
+        iou_threshold=iou_threshold,
+        max_det=max_det,
     )
-    ap_small = _compute_coco_ap_for_range(
-        ap_image_eval_data, COCO_IOU_THRESHOLDS, 0.0, SMALL_MAX_AREA
-    )
-    ap_medium = _compute_coco_ap_for_range(
-        ap_image_eval_data, COCO_IOU_THRESHOLDS, SMALL_MAX_AREA, MEDIUM_MAX_AREA
-    )
-    ap_large = _compute_coco_ap_for_range(
-        ap_image_eval_data, COCO_IOU_THRESHOLDS, MEDIUM_MAX_AREA, float("inf")
-    )
-
-    precision_at_conf, recall_at_conf = _compute_operating_point_pr_at_iou50(op_image_eval_data)
-    overall_count = _compute_count_metrics(count_records)
-    strata_metrics: dict[str, CountMetrics] = {
-        key: _compute_count_metrics([r for r in count_records if r.stratum == key])
-        for key in STRATUM_KEYS
-    }
-
-    metrics = DetectionMetrics(
-        map50=0.0 if map50_opt is None else map50_opt,
-        map50_95=0.0 if map50_95_opt is None else map50_95_opt,
-        ap_small=ap_small,
-        ap_medium=ap_medium,
-        ap_large=ap_large,
-        precision_at_conf=precision_at_conf,
-        recall_at_conf=recall_at_conf,
-        count=overall_count,
-        strata=strata_metrics,
-    )
-    return metrics, count_records
+    coco_aps = _compute_coco_ap_metrics(prepared)
+    return _evaluate_at_conf(prepared, coco_aps, conf_threshold=conf_threshold)
 
 
 def _compute_pareto_frontier(points: Sequence[SweepPoint]) -> list[SweepPoint]:
@@ -620,17 +668,28 @@ def run_goldman_sweep(
         raise ValueError("conf_thresholds must be non-empty")
     if not iou_thresholds:
         raise ValueError("iou_thresholds must be non-empty")
-
-    points: list[SweepPoint] = []
+    if max_det < 1:
+        raise ValueError(f"max_det must be >= 1, got {max_det}")
     for conf in conf_thresholds:
-        for iou in iou_thresholds:
-            metrics, _ = evaluate_detections(
-                ground_truths,
-                predictions,
-                conf_threshold=conf,
-                iou_threshold=iou,
-                max_det=max_det,
-            )
+        if not (0.0 <= conf <= 1.0):
+            raise ValueError(f"conf_threshold must be in [0.0, 1.0], got {conf}")
+    for iou in iou_thresholds:
+        if iou is not None and not (0.0 <= iou <= 1.0):
+            raise ValueError(f"iou_threshold must be in [0.0, 1.0], got {iou}")
+
+    pred_by_id = _validate_gt_and_preds(ground_truths, predictions)
+    points: list[SweepPoint] = []
+    # Hoist NMS, IoU matrix, and COCO AP outside the conf_threshold loop because AP is conf-invariant.
+    for iou in iou_thresholds:
+        prepared = _prepare_iou_eval_data(
+            ground_truths,
+            pred_by_id,
+            iou_threshold=iou,
+            max_det=max_det,
+        )
+        coco_aps = _compute_coco_ap_metrics(prepared)
+        for conf in conf_thresholds:
+            metrics, _ = _evaluate_at_conf(prepared, coco_aps, conf_threshold=conf)
             points.append(
                 SweepPoint(
                     conf_threshold=conf,

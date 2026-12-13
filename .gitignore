@@ -75,3 +75,6 @@ data/indian_store/**
 
 # Local training run outputs
 runs/
+
+# Never commit Kaggle notebook outputs
+notebooks/kaggle/**/*.ipynb

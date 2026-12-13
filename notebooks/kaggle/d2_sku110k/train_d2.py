@@ -63,9 +63,16 @@ def _install_runtime_deps() -> None:
 def _write_sku110k_yaml() -> None:
     import yaml
 
-    dataset_root = os.environ.get("SKU110K_DIR", "/kaggle/input/sku110k")
+    dataset_root = Path(os.environ.get("SKU110K_DIR", "/kaggle/input/sku110k"))
+    required_dirs = ("images/train", "images/val", "labels/train", "labels/val")
+    missing = [rel for rel in required_dirs if not (dataset_root / rel).is_dir()]
+    if missing:
+        raise FileNotFoundError(
+            f"SKU-110K YOLO directories missing under {dataset_root}: {missing}. "
+            "Ensure SKU110K_DIR points to the layout prepared by src/data/audit_sku110k.py."
+        )
     payload = {
-        "path": dataset_root,
+        "path": str(dataset_root),
         "train": "images/train",
         "val": "images/val",
         "test": "images/test",
@@ -97,7 +104,7 @@ def _render_plots() -> None:
 
 def main() -> None:
     git_ref = os.environ.get("GIT_REF", "main").strip() or "main"
-    os.environ["HF_TOKEN"] = _resolve_hf_token()
+    hf_token = _resolve_hf_token()
     _clone_repo(git_ref)
     _install_runtime_deps()
     _write_sku110k_yaml()
@@ -116,7 +123,7 @@ def main() -> None:
         str(MANIFEST_PATH),
         "--push-hf",
     ]
-    subprocess.run(cmd, cwd=REPO_DIR, check=True)
+    subprocess.run(cmd, cwd=REPO_DIR, env={**os.environ, "HF_TOKEN": hf_token}, check=True)
     _render_plots()
     logger.info("D2 training and evaluation complete -> %s", MANIFEST_PATH)
 

@@ -96,6 +96,15 @@ class EvalSweepConfig(BaseModel):
                 raise ValueError(f"iou_threshold must be in [0, 1] or null, got {val}")
         return values
 
+    @model_validator(mode="after")
+    def _validate_headline_conf_in_grid(self) -> EvalSweepConfig:
+        if not any(abs(c - self.headline_conf) < 1e-9 for c in self.conf_thresholds):
+            raise ValueError(
+                f"headline_conf ({self.headline_conf}) must appear in "
+                f"conf_thresholds ({self.conf_thresholds})"
+            )
+        return self
+
 
 class TilingConfig(BaseModel):
     """Optional SAHI-style high-res shelf tiling settings."""
@@ -164,6 +173,15 @@ class DetectorTrainConfig(BaseModel):
                 "min(eval_sweep.conf_thresholds) "
                 f"({min(self.eval_sweep.conf_thresholds)}) must be >= "
                 f"ultralytics.predict_conf_floor ({self.ultralytics.predict_conf_floor})"
+            )
+        if (
+            self.backend == "ultralytics"
+            and "end2end_no_nms" in self.ultralytics.nms_modes
+            and "yolo26" not in self.model_name.lower()
+        ):
+            raise ValueError(
+                "ultralytics.nms_modes='end2end_no_nms' is only supported for YOLO26 models "
+                f"(got model_name={self.model_name!r})"
             )
         return self
 
