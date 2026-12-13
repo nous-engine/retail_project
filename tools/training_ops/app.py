@@ -73,6 +73,7 @@ def _get_store(matrix: ExperimentMatrix) -> BoardStore:
 
 
 _SNAPSHOT_TTL_SECONDS = 60.0
+_PROJECT_KB_URL = "https://nous-engine-retail-kb.streamlit.app/"
 
 
 def _load_snapshot(
@@ -158,29 +159,10 @@ def _render_mission_board(
         key="board_tier_filter",
     )
 
-    done_count = 0
-    running_count = 0
-    claimed_count = 0
-    open_count = 0
-    failed_count = 0
-    blocked_count = 0
-
     rows: list[dict[str, str]] = []
     for spec in matrix.experiments:
         state = runs.get(spec.exp_id, RunState(exp_id=spec.exp_id))
         is_ready, reasons = evaluate_dependencies(spec, runs)
-        if state.status == "done":
-            done_count += 1
-        elif state.status == "running":
-            running_count += 1
-        elif state.status == "claimed":
-            claimed_count += 1
-        elif state.status == "failed":
-            failed_count += 1
-        elif not is_ready:
-            blocked_count += 1
-        else:
-            open_count += 1
 
         tier_label = _format_tier_badge(spec.tier)
         if tier_filter != "All" and tier_label != tier_filter:
@@ -203,15 +185,10 @@ def _render_mission_board(
             }
         )
 
-    c1, c2, c3, c4, c5, c6 = st.columns(6)
-    c1.metric("Done", done_count)
-    c2.metric("Running", running_count)
-    c3.metric("Claimed", claimed_count)
-    c4.metric("Open", open_count)
-    c5.metric("Failed", failed_count)
-    c6.metric("Blocked", blocked_count)
-
-    st.dataframe(rows, use_container_width=True, hide_index=True)
+    if not rows:
+        st.info("No experiments match the selected tier.")
+    else:
+        st.dataframe(rows, use_container_width=True, hide_index=True)
 
 
 def _render_claim_wizard(
@@ -733,6 +710,12 @@ def main() -> None:
                         st.rerun()
                     except (ValueError, BoardStoreError) as exc:
                         st.error(str(exc))
+
+        st.divider()
+        st.caption(
+            "Companion public docs Q&A (grounded in Team 29 ADRs): "
+            f"[Project Knowledge Base]({_PROJECT_KB_URL})"
+        )
 
     mission_summary = summarize_mission_and_hosts(matrix, runs)
     _render_mission_ticker(mission_summary)

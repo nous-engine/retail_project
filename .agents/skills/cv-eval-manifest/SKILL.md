@@ -5,7 +5,7 @@ description: Runbook for reproducible CV evaluation manifests, Goldman AP+MAE tu
 # CV Evaluation Manifest & Artifact Pinning Runbook
 
 ## Taxonomy & Split Hygiene
-- `SKU-110K` = 1-class generic shelf detection (`product = 0`), preserving official `8,233 / 588 / 2,941` splits.
+- `SKU-110K` = 1-class generic shelf detection (`product = 0`), referencing Goldman et al. CVPR 2019 paper counts (`8,233 / 588 / 2,941`, `11,762` total) alongside Team 29's audited `data/manifests/splits.csv` mirror/annotation-coverage counts (`8,219 / 588 / 2,936`, `11,743` total; `0` corrupt images, box-level invalid-box quarantine only — see `ADR-0007`).
 - `RPC` = 200-class recognition (`0..199`); index **train** exemplars only into FAISS — never `val` or `test`.
 - Custom Indian Store `I2` = split strictly by **capture session** with two-reviewer annotation cross-check.
 
