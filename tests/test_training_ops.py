@@ -10,9 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-import huggingface_hub
 import pytest
-from huggingface_hub.errors import HfHubHTTPError
 from pydantic import ValidationError
 from tools.training_ops.catalog import (
     DEFAULT_MATRIX_PATH,
@@ -42,6 +40,7 @@ from tools.training_ops.store import (
 )
 from tools.training_ops.validator import (
     ManifestValidationError,
+    _require_finite_float,
     format_whatsapp_update,
     validate_uploaded_manifests,
 )
@@ -67,37 +66,58 @@ def _make_manifest_bytes(
     max_det: int = 1000,
     max_det_comparable_to_1000: bool = True,
     pred_hit_max_det_cap_images: int = 0,
-    map50: float = 0.8123,
+    map50: Any = 0.8123,
     map50_95: float = 0.5012,
-    count_mae: float = 14.5,
+    count_mae: Any = 14.5,
     count_rmse: float = 21.1,
     nested_count: bool = True,
     goldman_sweep: object = _UNSET,
+    per_image_counts: object = _UNSET,
 ) -> bytes:
     if nested_count:
+        count_metrics: dict[str, object] = {
+            "n_images": 1,
+            "mae": count_mae,
+            "rmse": count_rmse,
+            "signed_bias": 0.0,
+            "exact_count_rate": 0.0,
+            "mean_gt_count": 120.0,
+            "mean_pred_count": 120.0,
+        }
         headline_metrics: dict[str, object] = {
             "map50": map50,
             "map50_95": map50_95,
-            "count": {"mae": count_mae, "rmse": count_rmse},
+            "ap_small": 0.25,
+            "ap_medium": 0.50,
+            "ap_large": 0.65,
+            "precision_at_conf": 0.82,
+            "recall_at_conf": 0.78,
+            "count": count_metrics,
+            "strata": {"lt_150": count_metrics},
         }
     else:
         headline_metrics = {
             "map50": map50,
             "map50_95": map50_95,
+            "precision_at_conf": 0.82,
+            "recall_at_conf": 0.78,
             "count_mae": count_mae,
             "count_rmse": count_rmse,
+            "strata": {},
         }
     sweep_value: object
     if goldman_sweep is _UNSET:
+        sweep_point: dict[str, object] = {
+            "conf_threshold": 0.25,
+            "iou_threshold": 0.70,
+            "max_det": max_det,
+            "metrics": headline_metrics,
+        }
         sweep_value = {
-            "points": [
-                {
-                    "conf_threshold": 0.25,
-                    "iou_threshold": 0.70,
-                    "max_det": max_det,
-                    "metrics": headline_metrics,
-                }
-            ]
+            "points": [sweep_point],
+            "best_map50_point": sweep_point,
+            "best_mae_point": sweep_point,
+            "pareto_frontier": [sweep_point],
         }
     else:
         sweep_value = goldman_sweep
@@ -112,6 +132,7 @@ def _make_manifest_bytes(
         "split": split,
         "split_manifest_sha256": split_sha,
         "model_family": "yolo11s.pt",
+        "hf_artifact_ref": None,
         "inference_params": {
             "nms_mode": nms_mode,
             "max_det": max_det,
@@ -122,6 +143,18 @@ def _make_manifest_bytes(
     }
     if sweep_value is not None:
         payload["goldman_sweep"] = sweep_value
+    if per_image_counts is _UNSET:
+        payload["per_image_counts"] = [
+            {
+                "image_id": "val_0001",
+                "gt_count": 120,
+                "pred_count": 120,
+                "residual": 0,
+                "stratum": "lt_150",
+            }
+        ]
+    elif per_image_counts is not None:
+        payload["per_image_counts"] = per_image_counts
     return json.dumps(payload).encode("utf-8")
 
 
@@ -219,7 +252,7 @@ def test_host_warnings_and_rendered_instructions_no_secrets() -> None:
     assert "--push-hf" in colab_code
     assert _SECRET_LITERAL_RE.search(colab_code) is None
 
-    # Lightning D3 1280: tmux, KAGGLEHUB_CACHE=/tmp/kagglehub_cache, /tmp/runs, no literal token
+    # Lightning D3 1280: tmux, KAGGLEHUB_CACHE=/tmp/kagglehub_cache, /tmp/runs, no-echo prompt
     d3_1280 = matrix.get_experiment("d3_1280")
     _, lightning_code = render_run_instructions(matrix, d3_1280, "lightning", ACTIVE_GIT_SHA)
     assert ACTIVE_GIT_SHA in lightning_code
@@ -227,9 +260,17 @@ def test_host_warnings_and_rendered_instructions_no_secrets() -> None:
     assert "tmux new -s d3_1280" in lightning_code
     assert "KAGGLEHUB_CACHE=/tmp/kagglehub_cache" in lightning_code
     assert "/tmp/runs" in lightning_code
-    assert 'export HF_TOKEN="<PASTE_YOUR_HF_TOKEN>"' in lightning_code
+    assert 'read -r -s -p "HF_TOKEN: " HF_TOKEN && echo && export HF_TOKEN' in lightning_code
+    assert 'export HF_TOKEN="' not in lightning_code
     assert "src.training.train_detector" in lightning_code
     assert _SECRET_LITERAL_RE.search(lightning_code) is None
+
+    # d3_tiled Colab & Lightning snippets override nms_modes to ['nms_auto'] to emit 1 manifest.
+    d3_tiled = matrix.get_experiment("d3_tiled")
+    _, d3_tiled_colab = render_run_instructions(matrix, d3_tiled, "colab", ACTIVE_GIT_SHA)
+    assert 'base_cfg.setdefault("ultralytics", {})["nms_modes"] = [\'nms_auto\']' in d3_tiled_colab
+    _, d3_tiled_lightning = render_run_instructions(matrix, d3_tiled, "lightning", ACTIVE_GIT_SHA)
+    assert 'cfg.setdefault("ultralytics", {})["nms_modes"] = [\'nms_auto\']' in d3_tiled_lightning
 
     # Colab & Lightning snippets must NEVER pass --smoke-dual-head, --imgsz, or --tiling as CLI flags.
     forbidden_cli_flags = ("--smoke-dual-head", "--imgsz", "--tiling")
@@ -539,7 +580,8 @@ def test_harvest_copies_manifests_and_updates_readme_idempotently(tmp_path: Path
         manifest_files=[("smoke_nms.json", smoke_nms), ("smoke_e2e.json", smoke_e2e)],
     )
 
-    readme_copy = tmp_path / "README.md"
+    readme_copy = tmp_path / "notebooks" / "kaggle" / "README.md"
+    readme_copy.parent.mkdir(parents=True, exist_ok=True)
     readme_copy.write_text(
         (REPO_ROOT / "notebooks" / "kaggle" / "README.md").read_text(encoding="utf-8"),
         encoding="utf-8",
@@ -711,6 +753,10 @@ def test_models_slug_url_and_cycle_validation() -> None:
 
 def test_hf_hub_board_store_mocked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """HFHubBoardStore handles missing tokens, 409/412 CAS conflicts, path layout, and single-head snapshots."""
+    huggingface_hub = pytest.importorskip("huggingface_hub")
+    hf_errors = pytest.importorskip("huggingface_hub.errors")
+    HfHubHTTPError = hf_errors.HfHubHTTPError
+
     unauth_store = HFHubBoardStore(repo_id="nous-engine/retail-cv-bi-artifacts", token=None)
     with pytest.raises(BoardStoreError, match="HF_TOKEN is required"):
         unauth_store.save_run(
@@ -845,3 +891,226 @@ def test_streamlit_isolation_and_python311_ast_guard() -> None:
             assert "streamlit" in imported_modules
         else:
             assert "streamlit" not in imported_modules, f"{py_file.name} must not import streamlit"
+        assert "numpy" not in imported_modules, f"{py_file.name} must not import numpy"
+        assert "src" not in imported_modules, f"{py_file.name} must not import src.*"
+
+
+def test_positive_manifest_fixture_matches_eval_manifest_contract() -> None:
+    """Positive manifest fixture validates cleanly against src.evaluation.detection_eval.EvalManifest."""
+    from src.evaluation.detection_eval import EvalManifest
+
+    raw_bytes = _make_manifest_bytes(split="val", split_sha=VAL_SPLIT_SHA)
+    parsed = EvalManifest.model_validate_json(raw_bytes.decode("utf-8"))
+    assert parsed.schema_version == "2.0.0"
+    assert parsed.dataset_name == "sku110k"
+    assert len(parsed.per_image_counts) == 1
+
+
+def test_duplicate_yaml_and_split_keys_rejected(tmp_path: Path) -> None:
+    """YAML loader rejects duplicate mapping keys and ExperimentMatrix rejects duplicate normalized split keys."""
+    yaml_text = (REPO_ROOT / "configs" / "experiment_matrix.yaml").read_text(encoding="utf-8")
+    dup_yaml = tmp_path / "dup_matrix.yaml"
+    dup_yaml.write_text(
+        yaml_text + '\ndefault_pinned_sha: "0000000000000000000000000000000000000000"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Duplicate YAML mapping key"):
+        load_experiment_matrix(dup_yaml)
+
+    raw_matrix = load_experiment_matrix(DEFAULT_MATRIX_PATH).model_dump()
+    raw_matrix["expected_split_sha256"] = {
+        "val": VAL_SPLIT_SHA,
+        " val ": TEST_SPLIT_SHA,
+    }
+    with pytest.raises(ValidationError, match="Duplicate normalized split key"):
+        ExperimentMatrix.model_validate(raw_matrix)
+
+
+def test_validator_regression_overflow_split_sha_cap_and_per_image_counts() -> None:
+    """Validator rejects 310-digit ints, cross-split SHAs, non-300 smoke e2e caps, and missing per_image_counts."""
+    matrix = load_experiment_matrix(DEFAULT_MATRIX_PATH)
+    expected_shas = resolve_expected_split_shas(matrix)
+    d2_spec = matrix.get_experiment("d2_640")
+    smoke_spec = matrix.get_experiment("d3_smoke")
+
+    # 310-digit int overflow guard in both _require_finite_float and uploaded JSON
+    with pytest.raises(ManifestValidationError, match="convertible finite float"):
+        _require_finite_float(10**310, field_name="mae")
+
+    overflow_bytes = _make_manifest_bytes(count_mae=10**310)
+    with pytest.raises(ManifestValidationError):
+        validate_uploaded_manifests(d2_spec, [("overflow.json", overflow_bytes)], expected_shas)
+
+    # split="test" with val SHA must be rejected (split-keyed lookup)
+    wrong_split_sha_bytes = _make_manifest_bytes(split="test", split_sha=VAL_SPLIT_SHA)
+    with pytest.raises(ManifestValidationError, match="expected 'test' SHA"):
+        validate_uploaded_manifests(
+            d2_spec, [("wrong_split.json", wrong_split_sha_bytes)], expected_shas
+        )
+
+    # d3_smoke end2end_no_nms with max_det=1000 and max_det_comparable_to_1000=False must be rejected
+    smoke_nms = _make_manifest_bytes(
+        split_sha="deadbeef", nms_mode="nms_auto", max_det=1000, max_det_comparable_to_1000=True
+    )
+    bad_e2e_cap = _make_manifest_bytes(
+        split_sha="deadbeef",
+        nms_mode="end2end_no_nms",
+        max_det=1000,
+        max_det_comparable_to_1000=False,
+    )
+    with pytest.raises(ManifestValidationError, match="max_det=300"):
+        validate_uploaded_manifests(
+            smoke_spec,
+            [("smoke_nms.json", smoke_nms), ("smoke_e2e.json", bad_e2e_cap)],
+            expected_shas,
+        )
+
+    # Missing per_image_counts rejected by _EvalManifestV2Payload
+    missing_counts = _make_manifest_bytes(per_image_counts=None)
+    with pytest.raises(ManifestValidationError, match="per_image_counts"):
+        validate_uploaded_manifests(d2_spec, [("no_counts.json", missing_counts)], expected_shas)
+
+
+def test_harvest_collision_free_filenames_and_custom_relpaths(tmp_path: Path) -> None:
+    """Same remote filename across experiments does not collide; custom --evals-dir produces valid relative README links."""
+    matrix = load_experiment_matrix(DEFAULT_MATRIX_PATH)
+    store = MemoryBoardStore()
+    head = store.get_head_revision()
+
+    bytes_640 = _make_manifest_bytes(split_sha=VAL_SPLIT_SHA, map50=0.81, count_mae=15.0)
+    bytes_1280 = _make_manifest_bytes(split_sha=VAL_SPLIT_SHA, map50=0.86, count_mae=11.0)
+
+    state_640 = RunState(
+        exp_id="d2_640",
+        status="done",
+        owner="Jyotiman",
+        host="kaggle",
+        pinned_sha=ACTIVE_GIT_SHA,
+        run_url="https://www.kaggle.com/code/jyotiman/d2-640-run",
+        hf_commit_sha=HF_WEIGHT_SHA,
+        manifests=[
+            SubmittedManifestSummary(
+                mode="nms_auto",
+                split="val",
+                map50=0.81,
+                map50_95=0.50,
+                best_mae=15.0,
+                best_rmse=21.0,
+                split_manifest_sha256=VAL_SPLIT_SHA,
+                max_det_comparable_to_1000=True,
+                pred_hit_max_det_cap_images=0,
+                filename="eval.json",
+            )
+        ],
+    )
+    head = store.save_run(
+        state_640,
+        expected_parent_sha=head,
+        commit_message="submit d2_640",
+        manifest_files=[("eval.json", bytes_640)],
+    )
+
+    state_1280 = RunState(
+        exp_id="d2_1280",
+        status="done",
+        owner="Meher Karthik",
+        host="lightning",
+        pinned_sha=ACTIVE_GIT_SHA,
+        run_url="https://lightning.ai/team/d2-1280-run",
+        hf_commit_sha=HF_WEIGHT_SHA,
+        manifests=[
+            SubmittedManifestSummary(
+                mode="nms_auto",
+                split="val",
+                map50=0.86,
+                map50_95=0.55,
+                best_mae=11.0,
+                best_rmse=17.0,
+                split_manifest_sha256=VAL_SPLIT_SHA,
+                max_det_comparable_to_1000=True,
+                pred_hit_max_det_cap_images=0,
+                filename="eval.json",
+            )
+        ],
+    )
+    store.save_run(
+        state_1280,
+        expected_parent_sha=head,
+        commit_message="submit d2_1280",
+        manifest_files=[("eval.json", bytes_1280)],
+    )
+
+    custom_evals_dir = tmp_path / "custom_evals"
+    custom_readme = tmp_path / "docs" / "README.md"
+    custom_readme.parent.mkdir(parents=True, exist_ok=True)
+    custom_readme.write_text(
+        (REPO_ROOT / "notebooks" / "kaggle" / "README.md").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+
+    result = harvest_from_store(
+        matrix, store, evals_dir=custom_evals_dir, readme_path=custom_readme
+    )
+    dest_640 = custom_evals_dir / "d2_640__eval.json"
+    dest_1280 = custom_evals_dir / "d2_1280__eval.json"
+    assert dest_640 in result.downloaded_paths
+    assert dest_1280 in result.downloaded_paths
+    assert dest_640.read_bytes() == bytes_640
+    assert dest_1280.read_bytes() == bytes_1280
+
+    readme_text = custom_readme.read_text(encoding="utf-8")
+    assert "(../custom_evals/d2_1280__eval.json)" in readme_text
+    assert (
+        custom_readme.parent / "../custom_evals/d2_1280__eval.json"
+    ).resolve() == dest_1280.resolve()
+
+
+def test_hf_store_compat_404_and_missing_remote_entry_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HFHubBoardStore handles EntryNotFoundError, 404 HfHubHTTPError, and huggingface_hub<1.0 without RemoteEntryNotFoundError."""
+    huggingface_hub = pytest.importorskip("huggingface_hub")
+    hf_errors = pytest.importorskip("huggingface_hub.errors")
+    HfHubHTTPError = hf_errors.HfHubHTTPError
+    EntryNotFoundError = hf_errors.EntryNotFoundError
+
+    if hasattr(hf_errors, "RemoteEntryNotFoundError"):
+        monkeypatch.delattr(hf_errors, "RemoteEntryNotFoundError")
+
+    class _FakeHfApi404:
+        def __init__(self, token: str | None = None) -> None:
+            self.token = token
+
+        def repo_info(self, *, repo_id: str, repo_type: str, token: str | None = None) -> object:
+            return SimpleNamespace(sha="3" * 40)
+
+        def list_repo_files(
+            self, *, repo_id: str, revision: str, repo_type: str, token: str | None = None
+        ) -> list[str]:
+            return ["ops/runs/d3_smoke.json", "ops/runs/d2_640.json", "ops/config.json"]
+
+    def _fake_download_not_found(
+        *,
+        repo_id: str,
+        filename: str,
+        repo_type: str,
+        revision: str,
+        force_download: bool,
+        token: str | None = None,
+    ) -> str:
+        if filename == "ops/runs/d3_smoke.json":
+            raise EntryNotFoundError("not found")
+        raise HfHubHTTPError(
+            "404 Not Found",
+            response=SimpleNamespace(status_code=404, headers={}, request=None),  # type: ignore[arg-type]
+        )
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", _FakeHfApi404)
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", _fake_download_not_found)
+
+    store = HFHubBoardStore(repo_id="nous-engine/retail-cv-bi-artifacts", token="fake-token")
+    head_sha, runs, cfg = store.load_snapshot(["d3_smoke", "d2_640"])
+    assert head_sha == "3" * 40
+    assert runs["d3_smoke"].status == "not_started"
+    assert runs["d2_640"].status == "not_started"
+    assert cfg.active_pinned_sha is None

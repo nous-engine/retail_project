@@ -52,12 +52,22 @@ def _pick_representative_run(
     )
 
 
+def _qualify_manifest_filename(exp_id: str, safe_name: str) -> str:
+    """Prefix safe_name with '<exp_id>__' unless it already starts with exp_id."""
+    if safe_name.startswith(f"{exp_id}_") or safe_name.startswith(f"{exp_id}."):
+        return safe_name
+    return f"{exp_id}__{safe_name}"
+
+
 def update_kaggle_readme(
     readme_text: str,
     matrix: ExperimentMatrix,
     runs_by_id: Mapping[str, RunState],
     *,
     evals_rel_dir: str = "evals/manifests",
+    manifest_paths: Mapping[tuple[str, str], Path] | None = None,
+    readme_path: Path | None = None,
+    evals_dir: Path | None = None,
 ) -> tuple[str, list[str]]:
     """Update matching experiment rows in notebooks/kaggle/README.md idempotently."""
     specs_by_id = {exp.exp_id: exp for exp in matrix.experiments}
@@ -120,8 +130,27 @@ def update_kaggle_readme(
             f"`{matrix.hf_repo_id}@{state.hf_commit_sha}`" if state.hf_commit_sha else "Pending"
         )
         metrics_cell = f"`mAP@50 = {primary.map50:.4f}`, `MAE = {primary.best_mae:.2f}`"
-        manifest_rel = f"{clean_evals_rel}/{primary.filename}"
-        manifest_cell = f"[`{manifest_rel}`](../../{manifest_rel})"
+        primary_safe = Path(primary.filename).name
+        qualified_name = _qualify_manifest_filename(spec.exp_id, primary_safe)
+        if manifest_paths is not None and (spec.exp_id, primary_safe) in manifest_paths:
+            dest_path = manifest_paths[(spec.exp_id, primary_safe)]
+        elif evals_dir is not None:
+            dest_path = evals_dir / qualified_name
+        else:
+            dest_path = Path(clean_evals_rel) / qualified_name
+
+        if readme_path is not None:
+            manifest_href = os.path.relpath(
+                dest_path.resolve(), readme_path.parent.resolve()
+            ).replace("\\", "/")
+            if evals_dir is not None and not evals_dir.is_absolute():
+                manifest_label = dest_path.as_posix()
+            else:
+                manifest_label = manifest_href.lstrip("./")
+        else:
+            manifest_label = f"{clean_evals_rel}/{dest_path.name}"
+            manifest_href = f"../../{manifest_label}"
+        manifest_cell = f"[`{manifest_label}`]({manifest_href})"
 
         new_cells = [
             cells[0],
@@ -155,6 +184,7 @@ def harvest_from_store(
     expected_split_shas = resolve_expected_split_shas(matrix)
 
     downloaded_paths: list[Path] = []
+    written_paths: dict[tuple[str, str], Path] = {}
     for exp in matrix.experiments:
         if exp.is_smoke:
             continue
@@ -171,17 +201,26 @@ def harvest_from_store(
         validate_uploaded_manifests(exp, downloaded_files, expected_split_shas)
 
         for safe_name, raw_bytes in downloaded_files:
-            dest = evals_dir / safe_name
+            qualified_name = _qualify_manifest_filename(exp.exp_id, safe_name)
+            dest = evals_dir / qualified_name
             if not dry_run:
                 evals_dir.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(raw_bytes)
             downloaded_paths.append(dest)
+            written_paths[(exp.exp_id, safe_name)] = dest
 
     updated_readme = False
     updated_exp_ids: list[str] = []
     if readme_path.is_file():
         original = readme_path.read_text(encoding="utf-8")
-        new_text, updated_exp_ids = update_kaggle_readme(original, matrix, runs_by_id)
+        new_text, updated_exp_ids = update_kaggle_readme(
+            original,
+            matrix,
+            runs_by_id,
+            manifest_paths=written_paths,
+            readme_path=readme_path,
+            evals_dir=evals_dir,
+        )
         if new_text != original:
             updated_readme = True
             if not dry_run:

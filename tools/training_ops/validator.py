@@ -8,6 +8,8 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
 from tools.training_ops.models import (
     MAX_MANIFEST_BYTES,
     ExperimentSpec,
@@ -16,6 +18,91 @@ from tools.training_ops.models import (
 )
 
 FORBIDDEN_EXTENSIONS = (".pt", ".onnx", ".faiss", ".jpg", ".jpeg", ".png")
+
+
+class _CountMetricsPayload(BaseModel):
+    """Pure-Python mirror of src.evaluation.detection_eval.CountMetrics."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    n_images: int = Field(ge=0)
+    mae: float = Field(ge=0.0)
+    rmse: float = Field(ge=0.0)
+    signed_bias: float
+    exact_count_rate: float = Field(ge=0.0, le=1.0)
+    mean_gt_count: float = Field(ge=0.0)
+    mean_pred_count: float = Field(ge=0.0)
+
+
+class _DetectionMetricsPayload(BaseModel):
+    """Pure-Python mirror of src.evaluation.detection_eval.DetectionMetrics."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    map50: float = Field(ge=0.0, le=1.0)
+    map50_95: float = Field(ge=0.0, le=1.0)
+    ap_small: float | None = Field(default=None, ge=0.0, le=1.0)
+    ap_medium: float | None = Field(default=None, ge=0.0, le=1.0)
+    ap_large: float | None = Field(default=None, ge=0.0, le=1.0)
+    precision_at_conf: float = Field(ge=0.0, le=1.0)
+    recall_at_conf: float = Field(ge=0.0, le=1.0)
+    count: _CountMetricsPayload
+    strata: dict[str, _CountMetricsPayload]
+
+
+class _PerImageCountRecordPayload(BaseModel):
+    """Pure-Python mirror of src.evaluation.detection_eval.PerImageCountRecord."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    image_id: str
+    gt_count: int = Field(ge=0)
+    pred_count: int = Field(ge=0)
+    residual: int
+    stratum: Literal["lt_150", "150_300", "gt_300"]
+
+
+class _SweepPointPayload(BaseModel):
+    """Pure-Python mirror of src.evaluation.detection_eval.SweepPoint."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    conf_threshold: float = Field(ge=0.0, le=1.0)
+    iou_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
+    max_det: int = Field(ge=1)
+    metrics: _DetectionMetricsPayload
+
+
+class _SweepResultPayload(BaseModel):
+    """Pure-Python mirror of src.evaluation.detection_eval.SweepResult."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    points: list[_SweepPointPayload]
+    best_map50_point: _SweepPointPayload
+    best_mae_point: _SweepPointPayload
+    pareto_frontier: list[_SweepPointPayload]
+
+
+class _EvalManifestV2Payload(BaseModel):
+    """Pure-Python mirror of src.evaluation.detection_eval.EvalManifest (v2.0.0)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
+
+    schema_version: Literal["2.0.0"]
+    run_id: str = Field(min_length=1)
+    experiment_id: str = Field(min_length=1)
+    created_at_utc: str = Field(min_length=1)
+    git_sha: str = Field(min_length=1)
+    dataset_name: Literal["sku110k"]
+    split: str = Field(min_length=1)
+    split_manifest_sha256: str = Field(min_length=1)
+    model_family: str = Field(min_length=1)
+    hf_artifact_ref: str | None = None
+    inference_params: dict[str, Any]
+    headline_metrics: _DetectionMetricsPayload
+    goldman_sweep: _SweepResultPayload
+    per_image_counts: list[_PerImageCountRecordPayload]
 
 
 class ManifestValidationError(ValueError):
@@ -49,7 +136,12 @@ def _require_finite_float(
 ) -> float:
     if isinstance(value, bool) or not isinstance(value, int | float):
         raise ManifestValidationError(f"{field_name} must be numeric, got {value!r}")
-    num = float(value)
+    try:
+        num = float(value)
+    except (OverflowError, ValueError) as exc:
+        raise ManifestValidationError(
+            f"{field_name} must be a convertible finite float, got {value!r}: {exc}"
+        ) from exc
     if not math.isfinite(num):
         raise ManifestValidationError(f"{field_name} must be finite, got {value!r}")
     if min_value is not None and num < min_value:
@@ -114,11 +206,6 @@ def validate_uploaded_manifests(
         )
 
     is_smoke = spec.is_smoke
-    valid_split_shas = {sha.strip() for sha in expected_split_shas.values() if sha and sha.strip()}
-    if not is_smoke and not valid_split_shas:
-        raise ManifestValidationError(
-            "No expected split_manifest_sha256 configured for non-smoke validation."
-        )
 
     seen_names: set[str] = set()
     summaries: list[SubmittedManifestSummary] = []
@@ -150,55 +237,42 @@ def validate_uploaded_manifests(
         if not isinstance(payload, dict):
             raise ManifestValidationError(f"{filename}: top-level JSON must be an object.")
 
-        if payload.get("schema_version") != "2.0.0":
+        try:
+            validated = _EvalManifestV2Payload.model_validate(payload)
+        except ValidationError as exc:
             raise ManifestValidationError(
-                f"{filename}: schema_version must be '2.0.0', got {payload.get('schema_version')!r}."
-            )
+                f"{filename}: invalid EvalManifest v2.0.0 schema: {exc}"
+            ) from exc
 
-        dataset_name = payload.get("dataset_name")
-        if dataset_name != "sku110k":
+        if validated.split not in {"val", "test"}:
             raise ManifestValidationError(
-                f"{filename}: dataset_name must be 'sku110k', got {dataset_name!r}."
+                f"{filename}: split must be 'val' or 'test', got {validated.split!r}."
             )
+        split_literal: Literal["val", "test"] = "val" if validated.split == "val" else "test"
 
-        raw_split = payload.get("split")
-        if not isinstance(raw_split, str) or raw_split not in {"val", "test"}:
-            raise ManifestValidationError(
-                f"{filename}: split must be 'val' or 'test', got {raw_split!r}."
-            )
-        split_literal: Literal["val", "test"] = "val" if raw_split == "val" else "test"
-
-        split_sha = payload.get("split_manifest_sha256")
-        if not isinstance(split_sha, str) or not split_sha.strip():
+        split_sha_clean = validated.split_manifest_sha256.strip()
+        if not split_sha_clean:
             raise ManifestValidationError(f"{filename}: missing non-empty 'split_manifest_sha256'.")
-        split_sha_clean = split_sha.strip()
-        if not is_smoke and split_sha_clean not in valid_split_shas:
-            raise ManifestValidationError(
-                f"{filename}: split_manifest_sha256 {split_sha_clean!r} does not match "
-                f"expected val/test SHAs ({sorted(valid_split_shas)})."
-            )
+        if not is_smoke:
+            expected_sha_for_split = (expected_split_shas.get(split_literal) or "").strip()
+            if not expected_sha_for_split:
+                raise ManifestValidationError(
+                    f"{filename}: no expected split_manifest_sha256 configured for split {split_literal!r}."
+                )
+            if split_sha_clean != expected_sha_for_split:
+                raise ManifestValidationError(
+                    f"{filename}: split_manifest_sha256 {split_sha_clean!r} does not match "
+                    f"expected {split_literal!r} SHA ({expected_sha_for_split!r})."
+                )
 
         map50, map50_95, best_mae, best_rmse = _extract_headline_metrics(payload, filename)
 
-        if not is_smoke:
-            raw_sweep = payload.get("goldman_sweep")
-            if isinstance(raw_sweep, list):
-                has_sweep = len(raw_sweep) > 0
-            elif isinstance(raw_sweep, Mapping):
-                points = raw_sweep.get("points")
-                has_sweep = isinstance(points, list) and len(points) > 0
-            else:
-                has_sweep = False
-            if not has_sweep:
-                raise ManifestValidationError(
-                    f"{filename}: non-smoke manifest requires a non-empty 'goldman_sweep' list."
-                )
-
-        raw_params = payload.get("inference_params")
-        if not isinstance(raw_params, Mapping):
+        if not is_smoke and not validated.goldman_sweep.points:
             raise ManifestValidationError(
-                f"{filename}: missing or invalid 'inference_params' object."
+                f"{filename}: non-smoke manifest requires a non-empty 'goldman_sweep.points' list."
             )
+
+        raw_params = validated.inference_params
 
         raw_mode = raw_params.get("nms_mode") or payload.get("mode") or "nms_auto"
         if not isinstance(raw_mode, str) or not raw_mode.strip():
@@ -266,10 +340,15 @@ def validate_uploaded_manifests(
         by_mode = {s.mode: params for s, params in raw_records}
         if "end2end_no_nms" in by_mode:
             e2e_params = by_mode["end2end_no_nms"]
-            if e2e_params.get("max_det_comparable_to_1000") is not False:
+            raw_e2e_max_det = e2e_params.get("max_det")
+            if (
+                e2e_params.get("max_det_comparable_to_1000") is not False
+                or type(raw_e2e_max_det) is not int
+                or raw_e2e_max_det != 300
+            ):
                 raise ManifestValidationError(
                     f"{spec.exp_id} 'end2end_no_nms' manifest must prove 300-box truncation with "
-                    "max_det_comparable_to_1000=False."
+                    "max_det=300 and max_det_comparable_to_1000=False."
                 )
 
     return summaries

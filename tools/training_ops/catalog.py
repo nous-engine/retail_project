@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -21,11 +22,36 @@ DEFAULT_MATRIX_PATH = Path(__file__).resolve().parents[2] / "configs" / "experim
 DEFAULT_SPLITS_CSV = Path(__file__).resolve().parents[2] / "data" / "manifests" / "splits.csv"
 
 
+class _UniqueKeySafeLoader(yaml.SafeLoader):
+    """YAML SafeLoader that rejects duplicate mapping keys."""
+
+
+def _construct_unique_mapping(
+    loader: yaml.SafeLoader,
+    node: yaml.nodes.MappingNode,
+    deep: bool = False,
+) -> dict[Any, Any]:
+    loader.flatten_mapping(node)
+    mapping: dict[Any, Any] = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if key in mapping:
+            raise ValueError(f"Duplicate YAML mapping key: {key!r}")
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+_UniqueKeySafeLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+    _construct_unique_mapping,
+)
+
+
 def load_experiment_matrix(path: Path = DEFAULT_MATRIX_PATH) -> ExperimentMatrix:
     """Load and validate the orchestration catalog from YAML."""
     if not path.is_file():
         raise FileNotFoundError(f"Experiment matrix YAML not found: {path}")
-    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    raw = yaml.load(path.read_text(encoding="utf-8"), Loader=_UniqueKeySafeLoader)
     return ExperimentMatrix.model_validate(raw)
 
 
@@ -207,6 +233,11 @@ def _render_colab_instructions(
 
     tiling_val = "True" if spec.tiling else "False"
     push_flag_line = '    "--push-hf",\n' if spec.requires_hf_push else ""
+    modes_override_line = (
+        f'base_cfg.setdefault("ultralytics", {{}})["nms_modes"] = {list(spec.expected_modes)!r}\n'
+        if spec.tiling and spec.expected_modes
+        else ""
+    )
 
     code = f'''import os
 import subprocess
@@ -267,7 +298,7 @@ base_cfg = yaml.safe_load((REPO_DIR / "{spec.config_path}").read_text(encoding="
 base_cfg["run_id"] = "{spec.exp_id}"
 base_cfg["imgsz"] = {spec.imgsz}
 base_cfg.setdefault("tiling", {{}})["enabled"] = {tiling_val}
-override_cfg_path = Path("/content/{spec.exp_id}_override.yaml")
+{modes_override_line}override_cfg_path = Path("/content/{spec.exp_id}_override.yaml")
 override_cfg_path.write_text(yaml.safe_dump(base_cfg, sort_keys=False), encoding="utf-8")
 
 cmd = [
@@ -301,15 +332,20 @@ def _render_lightning_instructions(
         "Launch a Lightning AI Studio GPU instance (T4 or L4) and open a terminal.",
         "Start a detached tmux session so browser disconnects do not kill training.",
         "Keep KAGGLEHUB_CACHE=/tmp/kagglehub_cache and outputs under /tmp/runs (10 GB persistent quota).",
-        "Paste your HF_TOKEN into the placeholder before running, then clean /tmp after upload.",
+        "Enter your HF_TOKEN at the no-echo prompt before running, then clean /tmp after upload.",
     ]
 
     tiling_py = "True" if spec.tiling else "False"
     push_flag_suffix = " \\\n  --push-hf" if spec.requires_hf_push else ""
+    modes_override_line = (
+        f'cfg.setdefault("ultralytics", {{}})["nms_modes"] = {list(spec.expected_modes)!r}\n'
+        if spec.tiling and spec.expected_modes
+        else ""
+    )
 
     code = f'''tmux new -s {spec.exp_id}
 
-export HF_TOKEN="<PASTE_YOUR_HF_TOKEN>"
+read -r -s -p "HF_TOKEN: " HF_TOKEN && echo && export HF_TOKEN
 export KAGGLEHUB_CACHE=/tmp/kagglehub_cache
 mkdir -p /tmp/kagglehub_cache /tmp/runs /tmp/outputs
 
@@ -339,7 +375,7 @@ cfg = yaml.safe_load(Path("{spec.config_path}").read_text(encoding="utf-8"))
 cfg["run_id"] = "{spec.exp_id}"
 cfg["imgsz"] = {spec.imgsz}
 cfg.setdefault("tiling", {{}})["enabled"] = {tiling_py}
-Path("/tmp/{spec.exp_id}_override.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+{modes_override_line}Path("/tmp/{spec.exp_id}_override.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
 PY
 
 python -m src.training.train_detector \\

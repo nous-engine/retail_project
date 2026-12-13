@@ -179,7 +179,9 @@ def _render_claim_wizard(
         if state.error_note:
             st.caption(f"Last note: {state.error_note}")
 
-    host_options: list[HostName] = ["kaggle", "colab", "lightning"]
+    host_options: list[HostName] = list(spec.allowed_hosts)
+    if st.session_state.get("wizard_host") not in host_options:
+        st.session_state["wizard_host"] = spec.recommended_host
     default_host_idx = host_options.index(spec.recommended_host)
     selected_host: HostName = st.selectbox(
         "GPU Host",
@@ -209,9 +211,14 @@ def _render_claim_wizard(
     with col_a:
         if st.button(
             "Claim Run",
-            disabled=not write_unlocked or not is_ready or state.status == "done",
+            disabled=not write_unlocked
+            or not is_ready
+            or state.status not in {"not_started", "failed"},
             use_container_width=True,
         ):
+            assert selected_host in spec.allowed_hosts, (
+                f"Host {selected_host!r} is not in allowed_hosts {spec.allowed_hosts} for {spec.exp_id}"
+            )
             new_state = RunState(
                 exp_id=spec.exp_id,
                 status="claimed",
@@ -238,7 +245,9 @@ def _render_claim_wizard(
     with col_b:
         if st.button(
             "Mark Running",
-            disabled=not write_unlocked or state.status not in {"claimed", "failed"},
+            disabled=not write_unlocked
+            or not is_ready
+            or state.status not in {"claimed", "failed"},
             use_container_width=True,
         ):
             new_state = state.model_copy(
@@ -269,7 +278,7 @@ def _render_claim_wizard(
             "Release Run",
             disabled=(
                 not write_unlocked
-                or state.status in {"not_started", "done"}
+                or state.status not in {"claimed", "running"}
                 or not can_release_or_fail
             ),
             use_container_width=True,
@@ -298,7 +307,12 @@ def _render_claim_wizard(
         error_note = st.text_input("Failure / OOM / Timeout Note", key="wizard_error_note")
         if st.button(
             "Mark Failed",
-            disabled=not write_unlocked or not error_note.strip() or not can_release_or_fail,
+            disabled=(
+                not write_unlocked
+                or state.status not in {"claimed", "running", "failed"}
+                or not error_note.strip()
+                or not can_release_or_fail
+            ),
         ):
             new_state = state.model_copy(
                 update={
@@ -325,7 +339,19 @@ def _render_claim_wizard(
                 st.error(f"Commit failed: {exc}")
 
     st.divider()
-    checklist, code = render_run_instructions(matrix, spec, selected_host, active_sha)
+    launch_sha = (
+        state.pinned_sha or active_sha if state.status in {"claimed", "running"} else active_sha
+    )
+    if (
+        state.status in {"claimed", "running"}
+        and state.pinned_sha
+        and state.pinned_sha != active_sha
+    ):
+        st.info(
+            f"Launch snippet uses claimed commit `{state.pinned_sha[:12]}` "
+            f"(board active SHA is `{active_sha[:12]}`)."
+        )
+    checklist, code = render_run_instructions(matrix, spec, selected_host, launch_sha)
     st.markdown("**Setup Checklist:**")
     for idx, item in enumerate(checklist, start=1):
         st.markdown(f"{idx}. {item}")
@@ -347,6 +373,24 @@ def _suggest_next_ready_run(
     return None
 
 
+def _render_post_submit_summary(
+    matrix: ExperimentMatrix,
+    runs: dict[str, RunState],
+) -> None:
+    last_wa = st.session_state.get("last_submitted_whatsapp")
+    if last_wa:
+        wa_exp_id, wa_text = last_wa
+        st.markdown(f"**Copy 3-Line WhatsApp Update (`{wa_exp_id}`):**")
+        st.code(wa_text, language="text")
+
+    next_spec = _suggest_next_ready_run(matrix, runs)
+    if next_spec is not None:
+        st.info(
+            f"Suggested next unclaimed ready run: **{next_spec.exp_id}** — "
+            f"{next_spec.title} (recommended host: `{next_spec.recommended_host}`)"
+        )
+
+
 def _render_submit_tab(
     matrix: ExperimentMatrix,
     runs: dict[str, RunState],
@@ -363,6 +407,7 @@ def _render_submit_tab(
     ]
     if not active_candidates:
         st.info("No claimed or running experiments found. Claim an experiment in Tab 2 first.")
+        _render_post_submit_summary(matrix, runs)
         return
 
     selected_exp_id = st.selectbox(
@@ -462,18 +507,7 @@ def _render_submit_tab(
         except BoardStoreError as exc:
             st.error(f"Commit failed: {exc}")
 
-    last_wa = st.session_state.get("last_submitted_whatsapp")
-    if last_wa:
-        wa_exp_id, wa_text = last_wa
-        st.markdown(f"**Copy 3-Line WhatsApp Update (`{wa_exp_id}`):**")
-        st.code(wa_text, language="text")
-
-    next_spec = _suggest_next_ready_run(matrix, runs)
-    if next_spec is not None:
-        st.info(
-            f"Suggested next unclaimed ready run: **{next_spec.exp_id}** — "
-            f"{next_spec.title} (recommended host: `{next_spec.recommended_host}`)"
-        )
+    _render_post_submit_summary(matrix, runs)
 
 
 def _render_leaderboard(

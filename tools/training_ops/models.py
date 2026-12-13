@@ -188,12 +188,19 @@ class ExperimentMatrix(BaseModel):
     def _check_split_shas(cls, value: dict[str, str]) -> dict[str, str]:
         cleaned: dict[str, str] = {}
         for split_name, sha in value.items():
+            norm_split = split_name.strip()
+            if not norm_split:
+                raise ValueError("expected_split_sha256 keys must be non-empty")
+            if norm_split in cleaned:
+                raise ValueError(
+                    f"Duplicate normalized split key in expected_split_sha256: {norm_split!r}"
+                )
             norm_sha = sha.strip()
             if not SHA256_HEX_RE.fullmatch(norm_sha):
                 raise ValueError(
                     f"expected_split_sha256[{split_name!r}] must be 64-char hex, got {sha!r}"
                 )
-            cleaned[split_name.strip()] = norm_sha
+            cleaned[norm_split] = norm_sha
         return cleaned
 
     @model_validator(mode="after")

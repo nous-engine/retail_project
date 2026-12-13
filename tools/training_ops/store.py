@@ -26,6 +26,31 @@ def _validate_manifest_filename(filename: str) -> str:
     return cleaned
 
 
+def _hf_download_exceptions() -> tuple[type[BaseException], ...]:
+    import huggingface_hub.errors as hf_errors
+    from huggingface_hub.errors import EntryNotFoundError, HfHubHTTPError
+
+    remote_not_found = getattr(hf_errors, "RemoteEntryNotFoundError", EntryNotFoundError)
+    if isinstance(remote_not_found, type) and issubclass(remote_not_found, BaseException):
+        return (EntryNotFoundError, remote_not_found, HfHubHTTPError)
+    return (EntryNotFoundError, HfHubHTTPError)
+
+
+def _is_hf_not_found_error(exc: BaseException) -> bool:
+    import huggingface_hub.errors as hf_errors
+    from huggingface_hub.errors import EntryNotFoundError, HfHubHTTPError
+
+    if isinstance(exc, EntryNotFoundError):
+        return True
+    remote_not_found = getattr(hf_errors, "RemoteEntryNotFoundError", None)
+    if isinstance(remote_not_found, type) and isinstance(exc, remote_not_found):
+        return True
+    if isinstance(exc, HfHubHTTPError):
+        status_code = getattr(getattr(exc, "response", None), "status_code", None)
+        return status_code == 404
+    return False
+
+
 class BoardStore(Protocol):
     """Persistence contract for per-run orchestration state, config, and manifests."""
 
@@ -110,7 +135,6 @@ class HFHubBoardStore:
         exp_ids: Sequence[str] | None = None,
     ) -> tuple[dict[str, RunState], set[str]]:
         from huggingface_hub import HfApi
-        from huggingface_hub.errors import EntryNotFoundError, RemoteEntryNotFoundError
 
         api = HfApi(token=self._token)
         existing_files = set(
@@ -121,6 +145,7 @@ class HFHubBoardStore:
                 token=self._token,
             )
         )
+        not_found_catch = _hf_download_exceptions()
 
         states: dict[str, RunState] = {}
         if exp_ids is None:
@@ -134,7 +159,11 @@ class HFHubBoardStore:
                     raw_text = self._download_json_text(rel_path, head_sha)
                     state = RunState.model_validate_json(raw_text)
                     states[state.exp_id] = state
-                except (EntryNotFoundError, RemoteEntryNotFoundError):
+                except not_found_catch as exc:
+                    if not _is_hf_not_found_error(exc):
+                        raise BoardStoreError(
+                            f"Failed to read {rel_path!r} from HF Hub: {exc}"
+                        ) from exc
                     continue
         else:
             for exp_id in exp_ids:
@@ -145,7 +174,11 @@ class HFHubBoardStore:
                 try:
                     raw_text = self._download_json_text(rel_path, head_sha)
                     states[exp_id] = RunState.model_validate_json(raw_text)
-                except (EntryNotFoundError, RemoteEntryNotFoundError):
+                except not_found_catch as exc:
+                    if not _is_hf_not_found_error(exc):
+                        raise BoardStoreError(
+                            f"Failed to read {rel_path!r} from HF Hub: {exc}"
+                        ) from exc
                     states[exp_id] = RunState(exp_id=exp_id, status="not_started")
 
         return states, existing_files
@@ -156,14 +189,17 @@ class HFHubBoardStore:
         *,
         existing_files: set[str] | None = None,
     ) -> BoardConfig:
-        from huggingface_hub.errors import EntryNotFoundError, RemoteEntryNotFoundError
-
         if existing_files is not None and "ops/config.json" not in existing_files:
             return BoardConfig()
+        not_found_catch = _hf_download_exceptions()
         try:
             raw_text = self._download_json_text("ops/config.json", head_sha)
             return BoardConfig.model_validate_json(raw_text)
-        except (EntryNotFoundError, RemoteEntryNotFoundError):
+        except not_found_catch as exc:
+            if not _is_hf_not_found_error(exc):
+                raise BoardStoreError(
+                    f"Failed to read 'ops/config.json' from HF Hub: {exc}"
+                ) from exc
             return BoardConfig()
 
     def load_snapshot(
