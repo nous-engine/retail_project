@@ -71,3 +71,4 @@ data/hf_cache/
 !.env.example
 data/indian_store/**
 !data/indian_store/.gitkeep
+/docs/local/
