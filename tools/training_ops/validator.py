@@ -249,6 +249,11 @@ def validate_uploaded_manifests(
                 f"{filename}: split must be 'val' or 'test', got {validated.split!r}."
             )
         split_literal: Literal["val", "test"] = "val" if validated.split == "val" else "test"
+        if not is_smoke and split_literal != spec.expected_split:
+            raise ManifestValidationError(
+                f"{filename}: experiment '{spec.exp_id}' expects split {spec.expected_split!r}, "
+                f"got {split_literal!r}."
+            )
 
         split_sha_clean = validated.split_manifest_sha256.strip()
         if not split_sha_clean:
@@ -311,9 +316,28 @@ def validate_uploaded_manifests(
                 f"{filename}: pred_hit_max_det_cap_images must be an integer >= 0, got {raw_hit_cap!r}."
             )
 
+        raw_imgsz = raw_params.get("effective_imgsz", raw_params.get("imgsz"))
+        parsed_imgsz: int | list[int] | None
+        if raw_imgsz is None:
+            parsed_imgsz = None
+        elif type(raw_imgsz) is int and raw_imgsz > 0:
+            parsed_imgsz = raw_imgsz
+        elif (
+            isinstance(raw_imgsz, list)
+            and len(raw_imgsz) > 0
+            and all(type(item) is int and item > 0 for item in raw_imgsz)
+        ):
+            parsed_imgsz = list(raw_imgsz)
+        else:
+            raise ManifestValidationError(
+                f"{filename}: effective_imgsz/imgsz must be a positive int or list of positive ints, "
+                f"got {raw_imgsz!r}."
+            )
+
         summary = SubmittedManifestSummary(
             mode=mode,
             split=split_literal,
+            imgsz=parsed_imgsz,
             map50=map50,
             map50_95=map50_95,
             best_mae=best_mae,
@@ -336,19 +360,17 @@ def validate_uploaded_manifests(
                 f"got {observed_modes}."
             )
 
-    if is_smoke:
-        by_mode = {s.mode: params for s, params in raw_records}
-        if "end2end_no_nms" in by_mode:
-            e2e_params = by_mode["end2end_no_nms"]
-            raw_e2e_max_det = e2e_params.get("max_det")
+    for summary, params in raw_records:
+        if summary.mode == "end2end_no_nms":
+            raw_e2e_max_det = params.get("max_det")
             if (
-                e2e_params.get("max_det_comparable_to_1000") is not False
+                params.get("max_det_comparable_to_1000") is not False
                 or type(raw_e2e_max_det) is not int
                 or raw_e2e_max_det != 300
             ):
                 raise ManifestValidationError(
-                    f"{spec.exp_id} 'end2end_no_nms' manifest must prove 300-box truncation with "
-                    "max_det=300 and max_det_comparable_to_1000=False."
+                    f"{spec.exp_id} 'end2end_no_nms' manifest ({summary.filename}) must prove "
+                    "300-box truncation with max_det=300 and max_det_comparable_to_1000=False."
                 )
 
     return summaries

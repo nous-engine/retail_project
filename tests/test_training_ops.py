@@ -14,11 +14,16 @@ import pytest
 from pydantic import ValidationError
 from tools.training_ops.catalog import (
     DEFAULT_MATRIX_PATH,
+    HOST_ORDER,
+    build_host_run_guide,
+    describe_action_button_help,
+    describe_next_step_callout,
     evaluate_dependencies,
     get_host_warnings,
     load_experiment_matrix,
     render_run_instructions,
     resolve_expected_split_shas,
+    summarize_mission_and_hosts,
 )
 from tools.training_ops.harvest import harvest_from_store, update_kaggle_readme
 from tools.training_ops.models import (
@@ -73,6 +78,8 @@ def _make_manifest_bytes(
     nested_count: bool = True,
     goldman_sweep: object = _UNSET,
     per_image_counts: object = _UNSET,
+    imgsz: object = _UNSET,
+    effective_imgsz: object = _UNSET,
 ) -> bytes:
     if nested_count:
         count_metrics: dict[str, object] = {
@@ -138,6 +145,8 @@ def _make_manifest_bytes(
             "max_det": max_det,
             "max_det_comparable_to_1000": max_det_comparable_to_1000,
             "pred_hit_max_det_cap_images": pred_hit_max_det_cap_images,
+            **({"imgsz": imgsz} if imgsz is not _UNSET else {}),
+            **({"effective_imgsz": effective_imgsz} if effective_imgsz is not _UNSET else {}),
         },
         "headline_metrics": headline_metrics,
     }
@@ -167,7 +176,13 @@ def test_experiment_matrix_loads_and_dependencies_gated() -> None:
     assert matrix.hf_repo_id == "nous-engine/retail-cv-bi-artifacts"
     assert matrix.cp1_baseline.map50 == pytest.approx(0.7317)
     assert matrix.cp1_baseline.best_mae == pytest.approx(23.3)
-    assert len(matrix.experiments) == 8
+    assert len(matrix.experiments) == 11
+
+    mandatory_exps = [exp for exp in matrix.experiments if exp.tier == "mandatory"]
+    optional_exps = [exp for exp in matrix.experiments if exp.tier == "optional"]
+    assert len(mandatory_exps) == 8
+    assert len(optional_exps) == 3
+    assert {exp.exp_id for exp in optional_exps} == {"d4_1280", "d2_test_eval", "d3_test_eval"}
 
     empty_states = {exp.exp_id: RunState(exp_id=exp.exp_id) for exp in matrix.experiments}
 
@@ -202,6 +217,44 @@ def test_experiment_matrix_loads_and_dependencies_gated() -> None:
     assert d4_ready_after is False
     assert any("Blocked:" in r for r in d4_reasons_after)
 
+    # Verify expected_split bindings
+    assert matrix.get_experiment("d2_test_eval").expected_split == "test"
+    assert matrix.get_experiment("d3_test_eval").expected_split == "test"
+    for exp in matrix.experiments:
+        if exp.exp_id not in {"d2_test_eval", "d3_test_eval"}:
+            assert exp.expected_split == "val"
+
+    # Optional test-split eval runs remain gated by blocked_reason even after 1280px runs finish.
+    d2_test_ready_before, d2_test_reasons_before = evaluate_dependencies(
+        matrix.get_experiment("d2_test_eval"), after_smoke
+    )
+    assert d2_test_ready_before is False
+    assert any("d2_1280" in r for r in d2_test_reasons_before)
+    assert any("eval-only --weights" in r for r in d2_test_reasons_before)
+
+    d3_test_ready_before, d3_test_reasons_before = evaluate_dependencies(
+        matrix.get_experiment("d3_test_eval"), after_smoke
+    )
+    assert d3_test_ready_before is False
+    assert any("d3_1280" in r for r in d3_test_reasons_before)
+    assert any("eval-only --weights" in r for r in d3_test_reasons_before)
+
+    after_1280 = {
+        **after_smoke,
+        "d2_1280": RunState(exp_id="d2_1280", status="done"),
+        "d3_1280": RunState(exp_id="d3_1280", status="done"),
+    }
+    d2_test_ready_after, d2_test_reasons_after = evaluate_dependencies(
+        matrix.get_experiment("d2_test_eval"), after_1280
+    )
+    assert d2_test_ready_after is False
+    assert any("Blocked:" in r and "eval-only --weights" in r for r in d2_test_reasons_after)
+    d3_test_ready_after, d3_test_reasons_after = evaluate_dependencies(
+        matrix.get_experiment("d3_test_eval"), after_1280
+    )
+    assert d3_test_ready_after is False
+    assert any("Blocked:" in r and "eval-only --weights" in r for r in d3_test_reasons_after)
+
 
 def test_host_warnings_and_rendered_instructions_no_secrets() -> None:
     """Platform warnings and launch code generation match host rules and contain zero secrets."""
@@ -228,16 +281,17 @@ def test_host_warnings_and_rendered_instructions_no_secrets() -> None:
     assert "--smoke-dual-head" in kaggle_smoke
     assert "--push-hf" not in kaggle_smoke
     assert "--strict-splits" in kaggle_smoke
-    assert 'UserSecretsClient().get_secret("HF_TOKEN")' in kaggle_smoke
+    assert "HF_TOKEN" not in kaggle_smoke
     assert _SECRET_LITERAL_RE.search(kaggle_smoke) is None
 
-    # Kaggle tiled D2: includes --tiling and --push-hf
+    # Kaggle tiled D2: includes --tiling, --push-hf, and Kaggle Secret HF_TOKEN
     d2_tiled = matrix.get_experiment("d2_tiled")
     _, kaggle_tiled = render_run_instructions(matrix, d2_tiled, "kaggle", ACTIVE_GIT_SHA)
     assert "notebooks/kaggle/d2_sku110k/train_d2.py" in kaggle_tiled
     assert "--tiling" in kaggle_tiled
     assert "--push-hf" in kaggle_tiled
     assert "--imgsz" in kaggle_tiled
+    assert 'UserSecretsClient().get_secret("HF_TOKEN")' in kaggle_tiled
     assert _SECRET_LITERAL_RE.search(kaggle_tiled) is None
 
     # Colab D2: /content/retail_project, userdata.get, ultralytics>=8.4.225, --strict-splits
@@ -309,13 +363,25 @@ def test_manifest_validator_accepts_valid_and_rejects_invalid() -> None:
     assert expected_shas["test"] == TEST_SPLIT_SHA
 
     d2_spec = matrix.get_experiment("d2_640")
-    d2_bytes = _make_manifest_bytes(split="test", split_sha=TEST_SPLIT_SHA, nested_count=True)
+    d2_bytes = _make_manifest_bytes(
+        split="val", split_sha=VAL_SPLIT_SHA, nested_count=True, imgsz=640
+    )
     d2_summaries = validate_uploaded_manifests(d2_spec, [("d2_640.json", d2_bytes)], expected_shas)
     assert len(d2_summaries) == 1
     assert d2_summaries[0].mode == "nms_auto"
-    assert d2_summaries[0].split == "test"
+    assert d2_summaries[0].split == "val"
+    assert d2_summaries[0].imgsz == 640
     assert d2_summaries[0].map50 == pytest.approx(0.8123)
     assert d2_summaries[0].best_mae == pytest.approx(14.5)
+
+    # effective_imgsz overrides imgsz when both are present
+    d2_eff_bytes = _make_manifest_bytes(
+        split="val", split_sha=VAL_SPLIT_SHA, imgsz=640, effective_imgsz=[640, 640]
+    )
+    d2_eff_summaries = validate_uploaded_manifests(
+        d2_spec, [("d2_eff.json", d2_eff_bytes)], expected_shas
+    )
+    assert d2_eff_summaries[0].imgsz == [640, 640]
 
     # Valid D3 dual-head (2 files)
     d3_spec = matrix.get_experiment("d3_640")
@@ -927,10 +993,12 @@ def test_duplicate_yaml_and_split_keys_rejected(tmp_path: Path) -> None:
 
 
 def test_validator_regression_overflow_split_sha_cap_and_per_image_counts() -> None:
-    """Validator rejects 310-digit ints, cross-split SHAs, non-300 smoke e2e caps, and missing per_image_counts."""
+    """Validator enforces expected_split, split-keyed SHAs, non-smoke e2e 300-cap, overflow, and per_image_counts."""
     matrix = load_experiment_matrix(DEFAULT_MATRIX_PATH)
     expected_shas = resolve_expected_split_shas(matrix)
     d2_spec = matrix.get_experiment("d2_640")
+    d2_test_spec = matrix.get_experiment("d2_test_eval")
+    d3_spec = matrix.get_experiment("d3_640")
     smoke_spec = matrix.get_experiment("d3_smoke")
 
     # 310-digit int overflow guard in both _require_finite_float and uploaded JSON
@@ -941,11 +1009,52 @@ def test_validator_regression_overflow_split_sha_cap_and_per_image_counts() -> N
     with pytest.raises(ManifestValidationError):
         validate_uploaded_manifests(d2_spec, [("overflow.json", overflow_bytes)], expected_shas)
 
-    # split="test" with val SHA must be rejected (split-keyed lookup)
-    wrong_split_sha_bytes = _make_manifest_bytes(split="test", split_sha=VAL_SPLIT_SHA)
+    # Reject split="test" uploaded to d2_640 (expected_split="val") even with valid test SHA
+    test_for_val_bytes = _make_manifest_bytes(split="test", split_sha=TEST_SPLIT_SHA)
+    with pytest.raises(ManifestValidationError, match="expects split 'val', got 'test'"):
+        validate_uploaded_manifests(
+            d2_spec, [("test_on_val.json", test_for_val_bytes)], expected_shas
+        )
+
+    # Reject split="val" uploaded to d2_test_eval (expected_split="test") even with valid val SHA
+    val_for_test_bytes = _make_manifest_bytes(split="val", split_sha=VAL_SPLIT_SHA)
+    with pytest.raises(ManifestValidationError, match="expects split 'test', got 'val'"):
+        validate_uploaded_manifests(
+            d2_test_spec, [("val_on_test.json", val_for_test_bytes)], expected_shas
+        )
+
+    # Cross-split SHA mismatch on matching split is rejected (split-keyed lookup)
+    wrong_val_sha_bytes = _make_manifest_bytes(split="val", split_sha=TEST_SPLIT_SHA)
+    with pytest.raises(ManifestValidationError, match="expected 'val' SHA"):
+        validate_uploaded_manifests(
+            d2_spec, [("wrong_val_sha.json", wrong_val_sha_bytes)], expected_shas
+        )
+    wrong_test_sha_bytes = _make_manifest_bytes(split="test", split_sha=VAL_SPLIT_SHA)
     with pytest.raises(ManifestValidationError, match="expected 'test' SHA"):
         validate_uploaded_manifests(
-            d2_spec, [("wrong_split.json", wrong_split_sha_bytes)], expected_shas
+            d2_test_spec, [("wrong_test_sha.json", wrong_test_sha_bytes)], expected_shas
+        )
+
+    # Non-smoke d3_640 end2end_no_nms with max_det=1000 must also be rejected (300-box truncation proof)
+    d3_nms_valid = _make_manifest_bytes(
+        split="val",
+        split_sha=VAL_SPLIT_SHA,
+        nms_mode="nms_auto",
+        max_det=1000,
+        max_det_comparable_to_1000=True,
+    )
+    d3_e2e_bad_cap = _make_manifest_bytes(
+        split="val",
+        split_sha=VAL_SPLIT_SHA,
+        nms_mode="end2end_no_nms",
+        max_det=1000,
+        max_det_comparable_to_1000=False,
+    )
+    with pytest.raises(ManifestValidationError, match="max_det=300"):
+        validate_uploaded_manifests(
+            d3_spec,
+            [("d3_nms.json", d3_nms_valid), ("d3_e2e.json", d3_e2e_bad_cap)],
+            expected_shas,
         )
 
     # d3_smoke end2end_no_nms with max_det=1000 and max_det_comparable_to_1000=False must be rejected
@@ -1114,3 +1223,313 @@ def test_hf_store_compat_404_and_missing_remote_entry_error(
     assert runs["d3_smoke"].status == "not_started"
     assert runs["d2_640"].status == "not_started"
     assert cfg.active_pinned_sha is None
+
+
+def test_summarize_mission_and_hosts_recommendations() -> None:
+    """summarize_mission_and_hosts prioritizes mandatory runs, skips discouraged hosts, and tracks busy state."""
+    assert "streamlit" not in sys.modules
+    assert HOST_ORDER == ("kaggle", "colab", "lightning")
+    matrix = load_experiment_matrix(DEFAULT_MATRIX_PATH)
+
+    # 1. All not_started: only d3_smoke is ready (mandatory, kaggle-only).
+    initial_states = {exp.exp_id: RunState(exp_id=exp.exp_id) for exp in matrix.experiments}
+    summary_0 = summarize_mission_and_hosts(matrix, initial_states)
+    assert summary_0.running_count == 0
+    assert summary_0.claimed_count == 0
+    assert summary_0.mandatory_open_ready == 1
+    assert summary_0.optional_open_ready == 0
+    assert summary_0.done_count == 0
+    assert summary_0.blocked_count == 10
+    assert summary_0.failed_count == 0
+    assert summary_0.hosts["kaggle"].status_label == "Free / Idle"
+    assert summary_0.hosts["kaggle"].recommended_exp_id == "d3_smoke"
+    assert summary_0.hosts["colab"].recommended_exp_id is None
+    assert summary_0.hosts["lightning"].recommended_exp_id is None
+
+    # 2. d3_smoke & d2_1280 done, d3_640 running on kaggle, d2_tiled claimed on colab:
+    #    d2_test_eval remains gated by blocked_reason, so optional_open_ready == 0.
+    mixed_states = {
+        **initial_states,
+        "d3_smoke": RunState(exp_id="d3_smoke", status="done"),
+        "d2_1280": RunState(exp_id="d2_1280", status="done"),
+        "d3_640": RunState(exp_id="d3_640", status="running", owner="Akshat", host="kaggle"),
+        "d2_tiled": RunState(exp_id="d2_tiled", status="claimed", owner="Rajesh", host="colab"),
+    }
+    summary_1 = summarize_mission_and_hosts(matrix, mixed_states)
+    assert summary_1.done_count == 2
+    assert summary_1.running_count == 1
+    assert summary_1.claimed_count == 1
+    assert summary_1.mandatory_open_ready == 3  # d2_640, d3_1280, d3_tiled
+    assert summary_1.optional_open_ready == 0
+    assert summary_1.blocked_count == 4  # d4_640, d4_1280, d2_test_eval, d3_test_eval
+    assert summary_1.failed_count == 0
+    assert summary_1.hosts["kaggle"].status_label == "Busy"
+    assert summary_1.hosts["kaggle"].active_runs == ["d3_640"]
+    assert summary_1.hosts["kaggle"].recommended_exp_id == "d2_640"
+    assert "d2_640" in summary_1.hosts["kaggle"].recommendation_text
+    assert summary_1.hosts["colab"].status_label == "Busy"
+    assert summary_1.hosts["colab"].recommended_exp_id == "d3_tiled"
+    assert summary_1.hosts["lightning"].status_label == "Free / Idle"
+    assert summary_1.hosts["lightning"].recommended_exp_id == "d3_1280"
+
+    # 3. With d2_test_eval unblocked in a synthetic copy and all mandatory runs done/running,
+    #    colab skips discouraged 1280px optional d2_test_eval while kaggle & lightning recommend it.
+    unblocked_experiments = [
+        exp.model_copy(update={"blocked_reason": None}) if exp.exp_id == "d2_test_eval" else exp
+        for exp in matrix.experiments
+    ]
+    unblocked_matrix = matrix.model_copy(update={"experiments": unblocked_experiments})
+    mostly_done_states = {
+        **initial_states,
+        "d3_smoke": RunState(exp_id="d3_smoke", status="done"),
+        "d2_640": RunState(exp_id="d2_640", status="done"),
+        "d3_640": RunState(exp_id="d3_640", status="done"),
+        "d2_1280": RunState(exp_id="d2_1280", status="done"),
+        "d3_1280": RunState(exp_id="d3_1280", status="running", owner="Jyotiman", host="lightning"),
+        "d2_tiled": RunState(exp_id="d2_tiled", status="done"),
+        "d3_tiled": RunState(exp_id="d3_tiled", status="done"),
+    }
+    summary_2 = summarize_mission_and_hosts(unblocked_matrix, mostly_done_states)
+    assert summary_2.mandatory_open_ready == 0
+    assert summary_2.optional_open_ready == 1
+    assert summary_2.hosts["kaggle"].status_label == "Free / Idle"
+    assert summary_2.hosts["kaggle"].recommended_exp_id == "d2_test_eval"
+    assert "(Optional)" in summary_2.hosts["kaggle"].recommendation_text
+    assert summary_2.hosts["lightning"].status_label == "Busy"
+    assert summary_2.hosts["lightning"].recommended_exp_id == "d2_test_eval"
+    assert summary_2.hosts["colab"].status_label == "Free / Idle"
+    assert summary_2.hosts["colab"].recommended_exp_id is None
+
+
+def test_summarize_mission_failed_accounting_and_retry_recommendations() -> None:
+    """Failed runs increment failed_count without inflating open_ready, and recommend retries last."""
+    matrix = load_experiment_matrix(DEFAULT_MATRIX_PATH)
+    base_states = {exp.exp_id: RunState(exp_id=exp.exp_id) for exp in matrix.experiments}
+
+    # d2_640 failed while d3_640..d3_tiled are still fresh open: failed_count=1, open_ready=5,
+    # and fresh open runs outrank the failed retry candidate.
+    mixed_failed = {
+        **base_states,
+        "d3_smoke": RunState(exp_id="d3_smoke", status="done"),
+        "d2_640": RunState(exp_id="d2_640", status="failed", owner="Akshat", error_note="OOM"),
+    }
+    summary_fresh_wins = summarize_mission_and_hosts(matrix, mixed_failed)
+    assert summary_fresh_wins.failed_count == 1
+    assert summary_fresh_wins.mandatory_open_ready == 5
+    assert summary_fresh_wins.optional_open_ready == 0
+    assert summary_fresh_wins.hosts["kaggle"].recommended_exp_id == "d3_640"
+    assert "(Retry)" not in summary_fresh_wins.hosts["kaggle"].recommendation_text
+
+    # When no fresh open run is eligible, ready failed d2_640 is recommended as a (Retry).
+    only_failed_left = {
+        **base_states,
+        "d3_smoke": RunState(exp_id="d3_smoke", status="done"),
+        "d2_640": RunState(exp_id="d2_640", status="failed", owner="Akshat", error_note="OOM"),
+        "d3_640": RunState(exp_id="d3_640", status="done"),
+        "d2_1280": RunState(exp_id="d2_1280", status="done"),
+        "d3_1280": RunState(exp_id="d3_1280", status="done"),
+        "d2_tiled": RunState(exp_id="d2_tiled", status="done"),
+        "d3_tiled": RunState(exp_id="d3_tiled", status="done"),
+    }
+    summary_retry = summarize_mission_and_hosts(matrix, only_failed_left)
+    assert summary_retry.failed_count == 1
+    assert summary_retry.mandatory_open_ready == 0
+    assert summary_retry.optional_open_ready == 0
+    assert summary_retry.hosts["kaggle"].recommended_exp_id == "d2_640"
+    assert "(Retry)" in summary_retry.hosts["kaggle"].recommendation_text
+
+
+def test_build_host_run_guide_structured_steps() -> None:
+    """Structured guides produce click-by-click steps, Kaggle runtime fixes, and 3 Lightning blocks."""
+    matrix = load_experiment_matrix(DEFAULT_MATRIX_PATH)
+
+    # Kaggle d3_smoke: omits HF_TOKEN secret step & code, includes rglob, /tmp/retail_bootstrap, PYTHONUNBUFFERED,
+    # instructs GPU T4 x2 (never P100 or TPU v5e-8)
+    smoke_spec = matrix.get_experiment("d3_smoke")
+    kaggle_smoke_guide = build_host_run_guide(matrix, smoke_spec, "kaggle", ACTIVE_GIT_SHA)
+    assert kaggle_smoke_guide.host == "kaggle"
+    assert all("HF_TOKEN" not in step.instruction for step in kaggle_smoke_guide.steps)
+    kaggle_instructions = " ".join(step.instruction for step in kaggle_smoke_guide.steps)
+    assert "P100" not in kaggle_instructions
+    assert "GPU T4 x2" in kaggle_instructions
+    assert "TPU v5e-8" in kaggle_instructions
+    assert "Internet → ON" in kaggle_instructions
+    kaggle_smoke_code_steps = [step for step in kaggle_smoke_guide.steps if step.code]
+    assert len(kaggle_smoke_code_steps) == 1
+    smoke_code = kaggle_smoke_code_steps[0].code or ""
+    assert 'rglob("sku110k.yaml")' in smoke_code
+    assert 'rglob("val")' in smoke_code
+    assert 'p.parent.name == "images"' in smoke_code
+    assert "/tmp/retail_bootstrap" in smoke_code
+    assert '"PYTHONUNBUFFERED": "1"' in smoke_code
+    assert '"SKU110K_DIR": str(dataset_root)' in smoke_code
+    assert "HF_TOKEN" not in smoke_code
+    assert _SECRET_LITERAL_RE.search(smoke_code) is None
+
+    # Kaggle d2_1280: includes HF_TOKEN secret step & auto-summary print, never P100
+    d2_1280 = matrix.get_experiment("d2_1280")
+    kaggle_1280_guide = build_host_run_guide(matrix, d2_1280, "kaggle", ACTIVE_GIT_SHA)
+    assert any("HF_TOKEN" in step.instruction for step in kaggle_1280_guide.steps)
+    assert all("P100" not in step.instruction for step in kaggle_1280_guide.steps)
+    d2_code = next(step.code for step in kaggle_1280_guide.steps if step.code)
+    assert 'rglob("sku110k.yaml")' in d2_code
+    assert 'rglob("val")' in d2_code
+    assert 'p.parent.name == "images"' in d2_code
+    assert '"SKU110K_DIR": str(dataset_root)' in d2_code
+    assert "/tmp/retail_bootstrap" in d2_code
+    assert '"PYTHONUNBUFFERED": "1"' in d2_code
+    assert "[MANIFEST]" in d2_code
+
+    # Colab d2_640: includes auto-download via google.colab.files.download
+    colab_guide = build_host_run_guide(
+        matrix, matrix.get_experiment("d2_640"), "colab", ACTIVE_GIT_SHA
+    )
+    colab_code_steps = [step for step in colab_guide.steps if step.code]
+    assert len(colab_code_steps) == 1
+    assert "google.colab" in (colab_code_steps[0].code or "")
+    assert "files.download" in (colab_code_steps[0].code or "")
+
+    # Lightning d3_1280: Block 1 clones ~/retail_project on CPU (no /tmp dataset download),
+    # Block 2 opens tmux, Block 3 uses set -euo pipefail + /tmp dataset + fail-safe cleanup
+    lightning_guide = build_host_run_guide(
+        matrix, matrix.get_experiment("d3_1280"), "lightning", ACTIVE_GIT_SHA
+    )
+    assert [step.step_number for step in lightning_guide.steps] == list(
+        range(1, len(lightning_guide.steps) + 1)
+    )
+    lightning_code_steps = [step for step in lightning_guide.steps if step.code]
+    assert len(lightning_code_steps) == 3
+    assert all(step.code_language == "bash" for step in lightning_code_steps)
+    block_1, block_2, block_3 = (step.code or "" for step in lightning_code_steps)
+    assert "~/retail_project" in block_1
+    assert "--upgrade" in block_1
+    assert "kagglehub.dataset_download" not in block_1
+    assert "/tmp/kagglehub_cache" not in block_1
+    assert "wipes `/tmp`" in lightning_guide.steps[2].instruction
+    assert block_2.strip() == "tmux new -s d3_1280"
+    assert block_3.startswith("set -euo pipefail")
+    assert "export KAGGLEHUB_CACHE=/tmp/kagglehub_cache" in block_3
+    assert "kagglehub.dataset_download" in block_3
+    assert "--splits-csv ~/retail_project/data/manifests/splits.csv" in block_3
+    assert 'read -r -s -p "HF_TOKEN: " HF_TOKEN && echo && export HF_TOKEN' in block_3
+    assert "cp /tmp/outputs/*.json ~/manifests/" in block_3
+    assert "rm -rf /tmp/runs/d3_1280" in block_3
+    assert (
+        re.search(r"rm\s+-rf\s+[^\n]*(?:/tmp/runs(?:\s|$)|/tmp/kagglehub_cache)", block_3) is None
+    )
+    assert block_3.index("cp /tmp/outputs/*.json ~/manifests/") < block_3.index(
+        "rm -rf /tmp/runs/d3_1280"
+    )
+    assert _SECRET_LITERAL_RE.search(block_1 + block_2 + block_3) is None
+
+
+def test_describe_action_button_help_tooltips() -> None:
+    """Action button tooltips explain button purpose and exact disabled reasons."""
+    matrix = load_experiment_matrix(DEFAULT_MATRIX_PATH)
+    d2_640 = matrix.get_experiment("d2_640")
+    d3_smoke = matrix.get_experiment("d3_smoke")
+
+    # Locked passcode
+    locked_help = describe_action_button_help(
+        state=RunState(exp_id="d2_640", status="not_started"),
+        write_unlocked=False,
+        is_ready=True,
+        blocked_reasons=[],
+        selected_host="kaggle",
+        spec=d2_640,
+        can_release_or_fail=True,
+    )
+    assert set(locked_help) == {"claim", "running", "release", "failed"}
+    for msg in locked_help.values():
+        assert "TEAM_PASSCODE" in msg
+        assert "Disabled:" in msg
+
+    # Unmet dependency + disallowed host
+    blocked_help = describe_action_button_help(
+        state=RunState(exp_id="d3_smoke", status="not_started"),
+        write_unlocked=True,
+        is_ready=False,
+        blocked_reasons=["Requires 'prereq' status == 'done'"],
+        selected_host="colab",
+        spec=d3_smoke,
+        can_release_or_fail=True,
+    )
+    assert "Unmet dependency" in blocked_help["claim"]
+    assert "not allowed" in blocked_help["claim"]
+    assert "Unmet dependency" in blocked_help["running"]
+
+    # Claimed by another teammate without admin override
+    claimed_other_help = describe_action_button_help(
+        state=RunState(exp_id="d2_640", status="claimed", owner="Jyotiman", host="kaggle"),
+        write_unlocked=True,
+        is_ready=True,
+        blocked_reasons=[],
+        selected_host="kaggle",
+        spec=d2_640,
+        can_release_or_fail=False,
+    )
+    assert "Already claimed by Jyotiman" in claimed_other_help["claim"]
+    assert "Ready to mark running" in claimed_other_help["running"]
+    assert "Admin override" in claimed_other_help["release"]
+    assert "Admin override" in claimed_other_help["failed"]
+
+    # Ready to claim
+    ready_help = describe_action_button_help(
+        state=RunState(exp_id="d2_640", status="not_started"),
+        write_unlocked=True,
+        is_ready=True,
+        blocked_reasons=[],
+        selected_host="kaggle",
+        spec=d2_640,
+        can_release_or_fail=True,
+    )
+    assert "Ready to claim on kaggle" in ready_help["claim"]
+    assert "Claim Run" in ready_help["running"]
+
+    # Failed ready wording references failure note inside this expander
+    failed_ready_help = describe_action_button_help(
+        state=RunState(exp_id="d2_640", status="failed", owner="Akshat", error_note="OOM"),
+        write_unlocked=True,
+        is_ready=True,
+        blocked_reasons=[],
+        selected_host="kaggle",
+        spec=d2_640,
+        can_release_or_fail=True,
+    )
+    assert (
+        "Enter a failure note in the box inside this expander to enable."
+        in failed_ready_help["failed"]
+    )
+
+
+def test_describe_next_step_callout_all_statuses() -> None:
+    """describe_next_step_callout returns tailored guidance across all 5 RunStatus values."""
+    not_started = RunState(exp_id="d2_640", status="not_started")
+    assert (
+        "passcode"
+        in describe_next_step_callout(not_started, write_unlocked=False, is_ready=True).lower()
+    )
+    assert (
+        "blocking dependency"
+        in describe_next_step_callout(not_started, write_unlocked=True, is_ready=False).lower()
+    )
+    assert "Claim Run" in describe_next_step_callout(
+        not_started, write_unlocked=True, is_ready=True
+    )
+
+    claimed = RunState(exp_id="d2_640", status="claimed")
+    assert "Mark Running" in describe_next_step_callout(claimed, write_unlocked=True, is_ready=True)
+
+    running = RunState(exp_id="d2_640", status="running")
+    assert "Tab 3" in describe_next_step_callout(running, write_unlocked=True, is_ready=True)
+
+    failed = RunState(exp_id="d2_640", status="failed")
+    assert (
+        "failure note"
+        in describe_next_step_callout(failed, write_unlocked=True, is_ready=True).lower()
+    )
+
+    done = RunState(exp_id="d2_640", status="done")
+    assert (
+        "complete" in describe_next_step_callout(done, write_unlocked=True, is_ready=True).lower()
+    )
