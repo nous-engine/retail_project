@@ -138,14 +138,14 @@
   {
     "id": "abstain-01",
     "pov": "Retail Stakeholder / Customer",
-    "question": "What is the weather forecast and cricket match score in Tokyo?",
+    "question": "What is the monsoon rainfall outlook and typhoon advisory in Kyoto?",
     "expected_paths": [],
     "expect_abstain": true
   },
   {
     "id": "abstain-02",
     "pov": "Mentor / Academic",
-    "question": "Which flavor of gelato did the university cafeteria serve on Tuesday afternoon?",
+    "question": "Which symphony did the Vienna Philharmonic rehearse on Tuesday afternoon?",
     "expected_paths": [],
     "expect_abstain": true
   }
