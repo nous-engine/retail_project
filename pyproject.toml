@@ -5,6 +5,7 @@ description = "IIIT-H AIML Batch 27 Team 29 — Intelligent Retail Product Detec
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "matplotlib>=3.9.0",
     "numpy>=1.26.4,<3.0.0",
     "opencv-python-headless>=4.10.0.84",
     "pillow>=10.4.0",
@@ -94,6 +95,9 @@ module = [
     "streamlit",
     "google",
     "google.*",
+    "torch",
+    "ultralytics",
+    "mlflow",
 ]
 ignore_missing_imports = true
 

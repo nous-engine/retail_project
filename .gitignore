@@ -72,3 +72,6 @@ data/hf_cache/
 data/indian_store/**
 !data/indian_store/.gitkeep
 /docs/local/
+
+# Local training run outputs
+runs/

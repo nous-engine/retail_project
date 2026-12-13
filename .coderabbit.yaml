@@ -36,3 +36,12 @@ reviews:
       instructions: |
         - Enforce public-corpus-only grounding and fail-closed frontmatter visibility (malformed or unrecognized visibility defaults to 'internal').
         - Keep tools/project_kb/requirements.txt isolated from root pyproject.toml and uv.lock for standalone HF Space deployment.
+    - path: "src/evaluation/**"
+      instructions: |
+        - Enforce dense shelf evaluation with max_det=1000 and SKU-110K 1-class taxonomy (product=0).
+        - Compute COCO AP on the full post-NMS/end2end box set up to max_det (untruncated by conf_threshold), and apply conf_threshold strictly to operating-point count MAE, strata, and precision/recall@conf.
+        - Keep EvalManifest pinned to schema_version 2.0.0 (extra="forbid", frozen=True).
+    - path: "src/training/**"
+      instructions: |
+        - Enforce deterministic seeding (PYTHONHASHSEED, random, numpy, torch/cudnn) and config cross-validation (min(conf_thresholds) >= predict_conf_floor).
+        - Preserve unfused YOLO26s dual-head (nms_auto at max_det=1000 vs end2end_no_nms at max_det=300 with transparent truncation accounting) and 40-char HF Hub commit SHA pinning.

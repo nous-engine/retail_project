@@ -4228,6 +4228,7 @@ name = "retail-cv-bi"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
+    { name = "matplotlib" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "opencv-python-headless" },
@@ -4275,6 +4276,7 @@ requires-dist = [
     { name = "faiss-cpu", marker = "extra == 'cv'", specifier = ">=1.9.0" },
     { name = "fastapi", marker = "extra == 'app'", specifier = ">=0.115.0" },
     { name = "huggingface-hub", marker = "extra == 'hf'", specifier = ">=0.26.0" },
+    { name = "matplotlib", specifier = ">=3.9.0" },
     { name = "mlflow", marker = "extra == 'app'", specifier = ">=3.17.0" },
     { name = "numpy", specifier = ">=1.26.4,<3.0.0" },
     { name = "open-clip-torch", marker = "extra == 'cv'", specifier = ">=2.29.0" },
