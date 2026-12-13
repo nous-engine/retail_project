@@ -1,0 +1,42 @@
+pov_starters:
+  "Teammate / Dev":
+    - "What checks does make agent-verify run and how does the review-ready CodeRabbit gate work?"
+    - "Why does YOLO26 end2end_no_nms require ultralytics>=8.4.225 and how does nms_auto differ?"
+    - "How does the Training Control Plane coordinate multi-cloud GPUs via Private HF Hub and parent_commit?"
+    - "How do SQLite WAL and PostgreSQL 16 enforce append-only observations and atomic inventory transfers?"
+  "Mentor / Academic":
+    - "How does Goldman CVPR 2019 AP-vs-MAE tuning with max_det=1000 solve dense shelf counting?"
+    - "How does EvalManifest v2.0.0 decouple full-curve COCO AP from operating-point conf_threshold counts?"
+    - "How are SKU-110K and RPC taxonomies and FAISS indices isolated to prevent evaluation leakage?"
+    - "What three-layer guardrails protect Workflow A read-only BI and Workflow B replenishment agents?"
+  "Retail Stakeholder / Customer":
+    - "How does qwen3.5:4b run on 6 GB edge GPUs under the VRAM mutex at zero recurring API cost?"
+    - "How does Stage 0 YuNet privacy protect shopper faces and EXIF data under DPDP Rules 2025?"
+    - "How does the inventory ledger prevent camera occlusion errors while reconciling store sales and transfers?"
+    - "How does the standalone Training Control Plane stay strictly decoupled from Store-Ops BI and store data?"
+
+adr_followups:
+  "0000":
+    - "Why did Team 29 reject a monolithic cloud VLM or merging SKU-110K with RPC?"
+    - "How do the six decoupled stages connect from Stage 0 YuNet privacy to Stage 5 LangGraph BI?"
+  "0001":
+    - "Why must contributors leave PROJECT_STATE.md untouched in feature PRs?"
+    - "What is the Ubuntu 24.04 gh CLI workaround for adding labels and checking PRs?"
+  "0002":
+    - "What crop quality and cosine similarity thresholds gate open-set RPC recognition?"
+    - "Why does default max_det=300 truncate crowded shelves and inflate MAE?"
+  "0003":
+    - "Which Ollama flags and GBNF/Instructor settings prevent hallucinations on 6 GB VRAM?"
+    - "Why must FAISS similarity search run strictly on faiss-cpu instead of faiss-gpu?"
+  "0004":
+    - "How are Private HF Hub checkpoints and rpc_eval_manifest.csv pinned via 40-character SHAs?"
+    - "Why were DVC, Weights & Biases, and self-hosted Langfuse v3 rejected in favor of MLflow?"
+  "0005":
+    - "Why are SKU-110K and RPC exempt from Stage 0 YuNet face blurring?"
+    - "How are public GitHub, Private HF Hub, and local gitignored store media separated?"
+  "0006":
+    - "How do sqlglot SELECT-only AST validation and bi_readonly protect Workflow A BI?"
+    - "What manager JWT authentication and expires_at TTL checks govern Workflow B replenishment?"
+  "0007":
+    - "How does SKU-110K akshatsaha/sku110k-yolo-team29 verify label_sha256 and split_sha256 digests?"
+    - "How do TEAM_PASSCODE write gates and ops/runs/<exp_id>.json protect the Training Control Plane?"
