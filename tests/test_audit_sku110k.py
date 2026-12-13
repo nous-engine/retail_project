@@ -5,10 +5,21 @@ from __future__ import annotations
 import csv
 from pathlib import Path
 
+import pytest
+import yaml
 from src.data.audit_sku110k import (
     MAX_ROUNDTRIP_ERROR_PX,
     SKU110K_CANONICAL_CLASS_ID,
     audit_and_convert_sku110k,
+    compute_labels_dir_sha256,
+    verify_yolo_export,
+)
+from src.data.audit_sku110k import (
+    main as audit_main,
+)
+from src.training.train_detector import (
+    load_dataset_split_from_yaml,
+    validate_splits_manifest_entry,
 )
 
 from tests.conftest import make_synthetic_shelf_bgr, save_synthetic_jpg
@@ -232,3 +243,170 @@ def test_d1_quarantined_image_still_checked_for_cross_split_duplicates(tmp_path:
         and {r["image_a"], r["image_b"]} == {"train_quarantined.jpg", "val_valid.jpg"}
         for r in dup_rows
     )
+
+
+def test_splits_csv_label_sha_export_yolo_and_validator_failures(tmp_path: Path) -> None:
+    """Verify upgraded splits.csv, --export-yolo-dir layout, and strict validator checks."""
+    raw_dir = tmp_path / "raw" / "sku110k"
+    processed_dir = tmp_path / "processed" / "detector"
+    manifests_dir = tmp_path / "manifests"
+    reports_dir = tmp_path / "reports"
+    qa_dir = tmp_path / "qa"
+    export_dir = tmp_path / "kaggle_export"
+
+    _build_mock_sku110k(raw_dir)
+
+    rc = audit_main(
+        [
+            "--raw-dir",
+            str(raw_dir),
+            "--processed-dir",
+            str(processed_dir),
+            "--manifests-dir",
+            str(manifests_dir),
+            "--reports-dir",
+            str(reports_dir),
+            "--qa-dir",
+            str(qa_dir),
+            "--qa-samples",
+            "5",
+            "--allow-clip-oob",
+            "--export-yolo-dir",
+            str(export_dir),
+        ]
+    )
+    assert rc == 0
+
+    # Exported Kaggle YOLO directory layout & relocatable sku110k.yaml (path omitted)
+    data_yaml = export_dir / "sku110k.yaml"
+    assert data_yaml.is_file()
+    yaml_cfg = yaml.safe_load(data_yaml.read_text(encoding="utf-8"))
+    assert "path" not in yaml_cfg
+    assert yaml_cfg == {
+        "train": "images/train",
+        "val": "images/val",
+        "test": "images/test",
+        "nc": 1,
+        "names": ["product"],
+    }
+
+    # Quarantined corrupt JPEG is excluded from export
+    assert (export_dir / "images" / "train" / "train_0.jpg").is_file()
+    assert not (export_dir / "images" / "train" / "train_corrupt.jpg").exists()
+    assert not (export_dir / "labels" / "train" / "train_corrupt.txt").exists()
+
+    # splits.csv carries clipped_box_count and deterministic 64-char label_sha256
+    exported_splits = export_dir / "splits.csv"
+    with exported_splits.open("r", encoding="utf-8") as fh:
+        rows = {r["split"]: r for r in csv.DictReader(fh)}
+    assert int(rows["train"]["clipped_box_count"]) == 1
+    assert int(rows["train"]["valid_box_count"]) == 2
+    assert len(rows["train"]["label_sha256"]) == 64
+    assert rows["train"]["label_sha256"] == compute_labels_dir_sha256(
+        export_dir / "labels" / "train"
+    )
+
+    verified = verify_yolo_export(export_dir)
+    assert verified["train"]["image_count"] == 1
+    assert verified["train"]["valid_box_count"] == 2
+    assert verified["train"]["clipped_box_count"] == 1
+
+    train_gts, _ = load_dataset_split_from_yaml(data_yaml, "train")
+    assert (
+        validate_splits_manifest_entry(
+            data_yaml,
+            train_gts,
+            split="train",
+            splits_csv_path=exported_splits,
+        )
+        == rows["train"]["split_sha256"]
+    )
+
+    # Tampered box count fails both verify_yolo_export and validate_splits_manifest_entry
+    with exported_splits.open("r", encoding="utf-8", newline="") as fh:
+        reader = csv.DictReader(fh)
+        fieldnames = list(reader.fieldnames or [])
+        all_rows = list(reader)
+    tampered_box_rows = [
+        {**r, "valid_box_count": "99"} if r["split"] == "train" else r for r in all_rows
+    ]
+    tampered_box_csv = tmp_path / "tampered_box_splits.csv"
+    with tampered_box_csv.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(tampered_box_rows)
+    with pytest.raises(ValueError, match="valid_box_count mismatch"):
+        validate_splits_manifest_entry(
+            data_yaml,
+            train_gts,
+            split="train",
+            splits_csv_path=tampered_box_csv,
+        )
+
+    # Tampered label_sha256 fails both validators
+    tampered_sha_csv = tmp_path / "tampered_sha_splits.csv"
+    tampered_sha_csv.write_text(
+        exported_splits.read_text(encoding="utf-8").replace(
+            rows["train"]["label_sha256"], "f" * 64
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="label_sha256 mismatch"):
+        validate_splits_manifest_entry(
+            data_yaml,
+            train_gts,
+            split="train",
+            splits_csv_path=tampered_sha_csv,
+        )
+
+    exported_splits.write_text(
+        tampered_sha_csv.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="label_sha256 mismatch"):
+        verify_yolo_export(export_dir)
+
+    # Missing/empty label_sha256 fails clearly stating the manifest must be regenerated
+    missing_lbl_sha_rows = [
+        {**r, "label_sha256": ""} if r["split"] == "train" else r for r in all_rows
+    ]
+    with exported_splits.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(missing_lbl_sha_rows)
+    with pytest.raises(ValueError, match="predates label_sha256"):
+        verify_yolo_export(export_dir)
+
+
+def test_d1_audit_purges_stale_files_on_rerun(tmp_path: Path) -> None:
+    """Re-running audit_and_convert_sku110k purges stale processed files before writing."""
+    raw_dir = tmp_path / "raw" / "sku110k"
+    processed_dir = tmp_path / "processed" / "detector"
+    manifests_dir = tmp_path / "manifests"
+    reports_dir = tmp_path / "reports"
+    qa_dir = tmp_path / "qa"
+    export_dir = tmp_path / "kaggle_export"
+
+    _build_mock_sku110k(raw_dir)
+    stale_lbl = processed_dir / "labels" / "train" / "stale_orphan.txt"
+    stale_img = processed_dir / "images" / "train" / "stale_orphan.jpg"
+    stale_lbl.parent.mkdir(parents=True, exist_ok=True)
+    stale_img.parent.mkdir(parents=True, exist_ok=True)
+    stale_lbl.write_text("0 0.5 0.5 0.1 0.1\n", encoding="utf-8")
+    stale_img.write_bytes(b"stale")
+
+    audit_and_convert_sku110k(
+        raw_dir=raw_dir,
+        processed_dir=processed_dir,
+        manifests_dir=manifests_dir,
+        reports_dir=reports_dir,
+        qa_dir=qa_dir,
+        qa_samples_per_split=5,
+        export_yolo_dir=export_dir,
+    )
+
+    assert not stale_lbl.exists()
+    assert not stale_img.exists()
+    assert not (export_dir / "labels" / "train" / "stale_orphan.txt").exists()
+    verified = verify_yolo_export(export_dir)
+    assert verified["train"]["image_count"] == 1

@@ -29,9 +29,9 @@ eval_sweep:
 
 tiling:
   enabled: false
-  tile_size: 640
+  tile_size: [640, 640]
   overlap_ratio: 0.2
-  nms_iou_threshold: 0.5
+  merge_iou: 0.5
 
 mlflow:
   enabled: true

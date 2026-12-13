@@ -21,9 +21,14 @@ Team 29 follows [ADR-0004](../../docs/decisions/0004-hybrid-kaggle-to-python-and
 | Exp ID | Model | Config | Kaggle Viewer URL | Git SHA | HF Hub Weight SHA | Headline mAP@50 & Count MAE | Manifest |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | `D1` / `CP1` | `YOLO11n` (subset) | `configs/detector.yaml` | [`team29-cp1-visual-demo`](https://www.kaggle.com/code/akshatsaha/team29-cp1-visual-demo) | `a537c27` | `nous-engine/retail-cv-bi-artifacts@1b1449d76141035377280448292818c0be15fc26` | `mAP@50 = 0.7317`, `MAE = 23.3` | [`evals/manifests/cp1_yolo11n_subset.json`](../../evals/manifests/cp1_yolo11n_subset.json) |
-| `D2` | `YOLO11s` | [`configs/d2_yolo11s.yaml`](../../configs/d2_yolo11s.yaml) | Pending | Pending | Pending | Pending | Pending |
-| `D3` | `YOLO26s` (`nms_auto` + `end2end_no_nms`) | [`configs/d3_yolo26s.yaml`](../../configs/d3_yolo26s.yaml) | Pending | Pending | Pending | Pending | Pending |
-| `D4` | `D-FINE-S` | [`configs/d4_dfine_s.yaml`](../../configs/d4_dfine_s.yaml) | Pending | Pending | Pending | Pending | Pending |
+| `D2` (`640`) | `YOLO11s` (`imgsz=640`) | [`configs/d2_yolo11s.yaml`](../../configs/d2_yolo11s.yaml) | Pending | Pending | Pending | Pending | Pending |
+| `D2` (`1280`) | `YOLO11s` (`imgsz=1280`) | [`configs/d2_yolo11s.yaml`](../../configs/d2_yolo11s.yaml) | Pending | Pending | Pending | Pending | Pending |
+| `D2` (`tiled`) | `YOLO11s` (`640x640` static tiling) | [`configs/d2_yolo11s.yaml`](../../configs/d2_yolo11s.yaml) | Pending | Pending | Pending | Pending | Pending |
+| `D3` (`smoke`) | `YOLO26s` dual-head smoke (`>300` GT val) | [`configs/d3_yolo26s.yaml`](../../configs/d3_yolo26s.yaml) | Pending | Pending | Pending | Pending | Pending |
+| `D3` (`640`) | `YOLO26s` (`imgsz=640`, `nms_auto` + `end2end_no_nms`) | [`configs/d3_yolo26s.yaml`](../../configs/d3_yolo26s.yaml) | Pending | Pending | Pending | Pending | Pending |
+| `D3` (`1280`) | `YOLO26s` (`imgsz=1280`, `nms_auto` + `end2end_no_nms`) | [`configs/d3_yolo26s.yaml`](../../configs/d3_yolo26s.yaml) | Pending | Pending | Pending | Pending | Pending |
+| `D3` (`tiled`) | `YOLO26s` (`640x640` static tiling, `nms_auto` + `end2end_no_nms`) | [`configs/d3_yolo26s.yaml`](../../configs/d3_yolo26s.yaml) | Pending | Pending | Pending | Pending | Pending |
+| `D4` (`640`) | `D-FINE-S` (`imgsz=640`) | [`configs/d4_dfine_s.yaml`](../../configs/d4_dfine_s.yaml) | Pending | Pending | Pending | Pending | Pending |
 | `R2` | `ResNet-50` (RPC `0..199`) | `configs/recognizer.yaml` | Pending | Pending | Pending | Pending | Pending |
 | `R3` | `CLIP ViT-B/32` | `configs/recognizer.yaml` | Pending | Pending | Pending | Pending | Pending |
 | `R4` | `DINOv2` | `configs/recognizer.yaml` | Pending | Pending | Pending | Pending | Pending |

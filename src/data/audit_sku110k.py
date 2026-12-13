@@ -23,12 +23,14 @@ import os
 import random
 import shutil
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
 import cv2
 import numpy as np
+import yaml
 from numpy.typing import NDArray
 
 logger = logging.getLogger(__name__)
@@ -76,6 +78,7 @@ class SplitAuditSummary:
     clipped_box_count: int
     corrupt_image_count: int
     max_roundtrip_error_px: float
+    label_sha256: str
     split_sha256: str
     qa_images_rendered: int
 
@@ -99,6 +102,32 @@ def compute_file_sha256(path: Path, chunk_size: int = 1024 * 1024) -> str:
         while chunk := fh.read(chunk_size):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def compute_label_text_sha256(text: str) -> str:
+    """Return deterministic SHA-256 hex digest of canonical UTF-8 YOLO label text."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    canonical = ("\n".join(lines) + "\n") if lines else ""
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def compute_split_label_sha256(label_hashes: Sequence[tuple[str, str]]) -> str:
+    """Compute deterministic split-level SHA-256 over sorted (label_filename, label_sha256)."""
+    digest = hashlib.sha256()
+    for fname, lbl_sha in sorted(label_hashes):
+        digest.update(f"{fname}:{lbl_sha}\n".encode())
+    return digest.hexdigest()
+
+
+def compute_labels_dir_sha256(labels_dir: Path) -> str:
+    """Compute deterministic split-level SHA-256 directly from a YOLO labels directory."""
+    if not labels_dir.is_dir():
+        raise FileNotFoundError(f"Labels directory not found: {labels_dir}")
+    hashes: list[tuple[str, str]] = []
+    for txt_path in sorted(labels_dir.glob("*.txt"), key=lambda p: p.name):
+        lbl_sha = compute_label_text_sha256(txt_path.read_text(encoding="utf-8"))
+        hashes.append((txt_path.name, lbl_sha))
+    return compute_split_label_sha256(hashes)
 
 
 def compute_dhash64(image_bgr: NDArray[np.uint8]) -> int:
@@ -126,11 +155,11 @@ def xyxy_to_yolo(
     width: int,
     height: int,
 ) -> tuple[float, float, float, float]:
-    """Convert absolute pixel xyxy box to normalized YOLO (xc, yc, w, h)."""
-    xc = ((x1 + x2) / 2.0) / float(width)
-    yc = ((y1 + y2) / 2.0) / float(height)
-    bw = (x2 - x1) / float(width)
-    bh = (y2 - y1) / float(height)
+    """Convert absolute pixel xyxy box to clamped normalized YOLO (xc, yc, w, h)."""
+    xc = min(1.0, max(0.0, ((x1 + x2) / 2.0) / float(width)))
+    yc = min(1.0, max(0.0, ((y1 + y2) / 2.0) / float(height)))
+    bw = min(1.0, max(0.0, (x2 - x1) / float(width)))
+    bh = min(1.0, max(0.0, (y2 - y1) / float(height)))
     return xc, yc, bw, bh
 
 
@@ -321,6 +350,21 @@ def _link_or_copy(src: Path, dst: Path, use_symlink: bool) -> None:
         shutil.copy2(src, dst)
 
 
+def _hardlink_or_copy(src: Path, dst: Path, prefer_hardlink: bool = True) -> None:
+    """Create a hardlink (resolving symlinks) or fall back to shutil.copy2 across filesystems."""
+    resolved_src = src.resolve()
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists() or dst.is_symlink():
+        dst.unlink()
+    if prefer_hardlink:
+        try:
+            os.link(resolved_src, dst)
+            return
+        except OSError:
+            pass
+    shutil.copy2(resolved_src, dst)
+
+
 def audit_and_convert_sku110k(
     raw_dir: Path,
     processed_dir: Path,
@@ -334,6 +378,8 @@ def audit_and_convert_sku110k(
     qa_samples_per_split: int = 20,
     seed: int = 42,
     symlink_images: bool = False,
+    export_yolo_dir: Path | None = None,
+    hardlink_export: bool = True,
 ) -> D1AuditResult:
     """Execute full Experiment D1 audit, conversion, hashing, and QA rendering."""
     images_root = raw_dir / "images"
@@ -362,11 +408,16 @@ def audit_and_convert_sku110k(
 
         out_img_dir = processed_dir / "images" / split
         out_lbl_dir = processed_dir / "labels" / split
+        if out_img_dir.exists():
+            shutil.rmtree(out_img_dir)
+        if out_lbl_dir.exists():
+            shutil.rmtree(out_lbl_dir)
         out_img_dir.mkdir(parents=True, exist_ok=True)
         out_lbl_dir.mkdir(parents=True, exist_ok=True)
 
         valid_images_for_qa: list[tuple[str, Path, list[ValidatedBox]]] = []
         split_file_hashes: list[tuple[str, str, str]] = []
+        split_label_hashes: list[tuple[str, str]] = []
         valid_box_count = 0
         invalid_box_count = 0
         clipped_box_count = 0
@@ -505,10 +556,12 @@ def audit_and_convert_sku110k(
                 continue
 
             _link_or_copy(img_path, out_img_path, use_symlink=symlink_images)
-            out_lbl_path.write_text("\n".join(yolo_lines) + "\n", encoding="utf-8")
+            label_text = "\n".join(yolo_lines) + "\n"
+            out_lbl_path.write_text(label_text, encoding="utf-8")
             file_sha = compute_file_sha256(img_path)
-            label_sha = compute_file_sha256(out_lbl_path)
+            label_sha = compute_label_text_sha256(label_text)
             split_file_hashes.append((image_name, file_sha, label_sha))
+            split_label_hashes.append((f"{label_stem}.txt", label_sha))
             valid_images_for_qa.append((image_name, img_path, validated_boxes))
 
         # Deterministic SHA-256 over sorted (filename, image_sha256, label_sha256) tuples
@@ -516,6 +569,7 @@ def audit_and_convert_sku110k(
         for fname, img_sha, lbl_sha in sorted(split_file_hashes):
             split_digest.update(f"{fname}:{img_sha}:{lbl_sha}\n".encode())
         split_sha256 = split_digest.hexdigest()
+        label_sha256 = compute_split_label_sha256(split_label_hashes)
 
         # Render visual QA overlays (>=20 per split when available)
         sample_count = min(qa_samples_per_split, len(valid_images_for_qa))
@@ -539,6 +593,7 @@ def audit_and_convert_sku110k(
             clipped_box_count=clipped_box_count,
             corrupt_image_count=corrupt_image_count,
             max_roundtrip_error_px=max_err_px,
+            label_sha256=label_sha256,
             split_sha256=split_sha256,
             qa_images_rendered=len(sampled_qa),
         )
@@ -623,6 +678,7 @@ def audit_and_convert_sku110k(
             "clipped_box_count",
             "corrupt_image_count",
             "max_roundtrip_error_px",
+            "label_sha256",
             "split_sha256",
             "created_at_utc",
         ],
@@ -638,12 +694,22 @@ def audit_and_convert_sku110k(
                 "clipped_box_count": s.clipped_box_count,
                 "corrupt_image_count": s.corrupt_image_count,
                 "max_roundtrip_error_px": f"{s.max_roundtrip_error_px:.6f}",
+                "label_sha256": s.label_sha256,
                 "split_sha256": s.split_sha256,
                 "created_at_utc": created_at,
             }
             for s in split_summaries.values()
         ],
     )
+
+    if export_yolo_dir is not None:
+        export_yolo_dataset(
+            processed_dir=processed_dir,
+            splits_csv_path=splits_manifest_path,
+            export_dir=export_yolo_dir,
+            splits=splits,
+            hardlink_images=hardlink_export,
+        )
 
     return D1AuditResult(
         splits=split_summaries,
@@ -653,6 +719,201 @@ def audit_and_convert_sku110k(
         quarantined_images_report_path=quarantined_path,
         duplicates_report_path=duplicates_path,
     )
+
+
+def export_yolo_dataset(
+    processed_dir: Path,
+    splits_csv_path: Path,
+    export_dir: Path,
+    *,
+    splits: tuple[str, ...] = OFFICIAL_SPLITS,
+    hardlink_images: bool = True,
+) -> Path:
+    """Export a self-contained Kaggle-uploadable YOLO dataset and verify its integrity."""
+    if not splits_csv_path.is_file():
+        raise FileNotFoundError(f"splits.csv not found: {splits_csv_path}")
+
+    export_dir.mkdir(parents=True, exist_ok=True)
+    for split in splits:
+        src_img_dir = processed_dir / "images" / split
+        src_lbl_dir = processed_dir / "labels" / split
+        if not src_img_dir.is_dir():
+            raise FileNotFoundError(f"Processed split images directory not found: {src_img_dir}")
+        if not src_lbl_dir.is_dir():
+            raise FileNotFoundError(f"Processed split labels directory not found: {src_lbl_dir}")
+
+        dst_img_dir = export_dir / "images" / split
+        dst_lbl_dir = export_dir / "labels" / split
+        if dst_img_dir.exists():
+            shutil.rmtree(dst_img_dir)
+        if dst_lbl_dir.exists():
+            shutil.rmtree(dst_lbl_dir)
+        dst_img_dir.mkdir(parents=True, exist_ok=True)
+        dst_lbl_dir.mkdir(parents=True, exist_ok=True)
+
+        for img_path in sorted(src_img_dir.iterdir()):
+            if not img_path.is_file():
+                continue
+            _hardlink_or_copy(
+                img_path, dst_img_dir / img_path.name, prefer_hardlink=hardlink_images
+            )
+
+        for lbl_path in sorted(src_lbl_dir.glob("*.txt")):
+            shutil.copy2(lbl_path, dst_lbl_dir / lbl_path.name)
+
+    yaml_payload = {
+        "train": "images/train",
+        "val": "images/val",
+        "test": "images/test",
+        "nc": 1,
+        "names": [SKU110K_CANONICAL_CLASS_NAME],
+    }
+    (export_dir / "sku110k.yaml").write_text(
+        yaml.safe_dump(yaml_payload, sort_keys=False),
+        encoding="utf-8",
+    )
+    shutil.copy2(splits_csv_path, export_dir / "splits.csv")
+    verify_yolo_export(export_dir, expected_splits=splits)
+    return export_dir
+
+
+def verify_yolo_export(
+    export_dir: Path,
+    *,
+    expected_splits: tuple[str, ...] = OFFICIAL_SPLITS,
+) -> dict[str, dict[str, object]]:
+    """Verify exported YOLO images, labels, sku110k.yaml, and splits.csv match strictly."""
+    yaml_path = export_dir / "sku110k.yaml"
+    if not yaml_path.is_file():
+        raise FileNotFoundError(f"Exported sku110k.yaml missing: {yaml_path}")
+    cfg = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+    if not isinstance(cfg, dict) or cfg.get("nc") != 1 or cfg.get("names") != ["product"]:
+        raise ValueError(f"Invalid sku110k.yaml schema in {yaml_path}: {cfg!r}")
+
+    raw_path = cfg.get("path")
+    if raw_path is None or str(raw_path).strip() == "":
+        base_dir = yaml_path.parent.resolve()
+    else:
+        candidate = Path(str(raw_path))
+        base_dir = (
+            candidate.resolve()
+            if candidate.is_absolute()
+            else (yaml_path.parent / candidate).resolve()
+        )
+
+    splits_csv = export_dir / "splits.csv"
+    if not splits_csv.is_file():
+        raise FileNotFoundError(f"Exported splits.csv missing: {splits_csv}")
+
+    with splits_csv.open("r", encoding="utf-8", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    rows_by_split = {(r.get("split") or "").strip(): r for r in rows}
+
+    verified: dict[str, dict[str, object]] = {}
+    for split in expected_splits:
+        if split not in rows_by_split:
+            raise ValueError(f"Split {split!r} missing from exported {splits_csv}")
+        if split not in cfg:
+            raise ValueError(f"Split {split!r} missing from exported {yaml_path}")
+        row = rows_by_split[split]
+        split_entry = Path(str(cfg[split]))
+        img_dir = split_entry if split_entry.is_absolute() else (base_dir / split_entry).resolve()
+        if img_dir.parent.name == "images":
+            lbl_dir = img_dir.parent.parent / "labels" / img_dir.name
+        else:
+            lbl_dir = img_dir.parent / "labels"
+        if not img_dir.is_dir() or not lbl_dir.is_dir():
+            raise FileNotFoundError(f"Missing exported images/labels dirs for split {split!r}")
+
+        img_files = sorted(p for p in img_dir.iterdir() if p.is_file() and not p.is_symlink())
+        lbl_files = sorted(lbl_dir.glob("*.txt"))
+
+        img_stems = {p.stem: p for p in img_files}
+        lbl_stems = {p.stem: p for p in lbl_files}
+        if set(img_stems) != set(lbl_stems):
+            raise ValueError(
+                f"Exported split {split!r} image/label stem mismatch: "
+                f"imgs_only={sorted(set(img_stems) - set(lbl_stems))[:5]}, "
+                f"lbls_only={sorted(set(lbl_stems) - set(img_stems))[:5]}"
+            )
+
+        expected_img_count = int((row.get("image_count") or "").strip())
+        if len(img_files) != expected_img_count:
+            raise ValueError(
+                f"Exported split {split!r} image_count mismatch: "
+                f"actual={len(img_files)} vs manifest={expected_img_count}"
+            )
+
+        expected_box_count = int((row.get("valid_box_count") or "").strip())
+        clipped_box_count = int((row.get("clipped_box_count") or "0").strip())
+        if clipped_box_count < 0 or clipped_box_count > expected_box_count:
+            raise ValueError(
+                f"Exported split {split!r} invalid clipped_box_count={clipped_box_count} "
+                f"(valid_box_count={expected_box_count})"
+            )
+
+        total_boxes = 0
+        file_hashes: list[tuple[str, str, str]] = []
+        for stem in sorted(img_stems):
+            img_path = img_stems[stem]
+            lbl_path = lbl_stems[stem]
+            lbl_text = lbl_path.read_text(encoding="utf-8")
+            lines = [ln.strip() for ln in lbl_text.splitlines() if ln.strip()]
+            for ln in lines:
+                parts = ln.split()
+                if len(parts) != 5 or parts[0] != str(SKU110K_CANONICAL_CLASS_ID):
+                    raise ValueError(f"Invalid YOLO label line in {lbl_path}: {ln!r}")
+                coords = [float(v) for v in parts[1:]]
+                if not all(0.0 <= v <= 1.0 for v in coords):
+                    raise ValueError(f"Out-of-range YOLO coords in {lbl_path}: {ln!r}")
+            total_boxes += len(lines)
+            file_hashes.append(
+                (
+                    img_path.name,
+                    compute_file_sha256(img_path),
+                    compute_label_text_sha256(lbl_text),
+                )
+            )
+
+        if total_boxes != expected_box_count:
+            raise ValueError(
+                f"Exported split {split!r} valid_box_count mismatch: "
+                f"actual={total_boxes} vs manifest={expected_box_count}"
+            )
+
+        expected_label_sha = (row.get("label_sha256") or "").strip()
+        if not expected_label_sha:
+            raise ValueError(
+                f"Exported split {split!r} in {splits_csv} is missing 'label_sha256'; "
+                "this manifest predates label_sha256 and must be regenerated via "
+                "python -m src.data.audit_sku110k."
+            )
+        actual_label_sha = compute_labels_dir_sha256(lbl_dir)
+        if actual_label_sha != expected_label_sha:
+            raise ValueError(
+                f"Exported split {split!r} label_sha256 mismatch: "
+                f"actual={actual_label_sha} vs manifest={expected_label_sha}"
+            )
+
+        split_digest = hashlib.sha256()
+        for fname, img_sha, lbl_sha in sorted(file_hashes):
+            split_digest.update(f"{fname}:{img_sha}:{lbl_sha}\n".encode())
+        actual_split_sha = split_digest.hexdigest()
+        expected_split_sha = (row.get("split_sha256") or "").strip()
+        if actual_split_sha != expected_split_sha:
+            raise ValueError(
+                f"Exported split {split!r} split_sha256 mismatch: "
+                f"actual={actual_split_sha} vs manifest={expected_split_sha}"
+            )
+
+        verified[split] = {
+            "image_count": len(img_files),
+            "valid_box_count": total_boxes,
+            "clipped_box_count": clipped_box_count,
+            "label_sha256": actual_label_sha,
+            "split_sha256": actual_split_sha,
+        }
+    return verified
 
 
 def _write_csv(
@@ -682,6 +943,18 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--min-area-px", type=float, default=1.0)
     parser.add_argument("--allow-clip-oob", action="store_true")
     parser.add_argument("--symlink-images", action="store_true")
+    parser.add_argument(
+        "--export-yolo-dir",
+        type=Path,
+        default=None,
+        help="Optional output directory for a verified Kaggle-uploadable YOLO dataset.",
+    )
+    parser.add_argument(
+        "--hardlink-export",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use hardlinks (with copy2 fallback) when populating --export-yolo-dir.",
+    )
     parser.add_argument("--seed", type=int, default=42)
     return parser
 
@@ -702,19 +975,25 @@ def main(argv: list[str] | None = None) -> int:
         qa_samples_per_split=args.qa_samples,
         seed=args.seed,
         symlink_images=args.symlink_images,
+        export_yolo_dir=args.export_yolo_dir,
+        hardlink_export=bool(args.hardlink_export),
     )
     for split, summary in result.splits.items():
         logger.info(
-            "D1 [%s] imgs=%d valid_boxes=%d invalid=%d corrupt=%d max_err=%.4fpx sha256=%s",
+            "D1 [%s] imgs=%d valid_boxes=%d clipped=%d invalid=%d corrupt=%d max_err=%.4fpx lbl_sha=%s sha256=%s",
             split,
             summary.image_count,
             summary.valid_box_count,
+            summary.clipped_box_count,
             summary.invalid_box_count,
             summary.corrupt_image_count,
             summary.max_roundtrip_error_px,
+            summary.label_sha256[:12],
             summary.split_sha256[:12],
         )
     logger.info("D1 duplicate pairs detected: %d", result.duplicate_pairs)
+    if args.export_yolo_dir is not None:
+        logger.info("D1 exported verified YOLO dataset -> %s", args.export_yolo_dir)
     return 0
 
 

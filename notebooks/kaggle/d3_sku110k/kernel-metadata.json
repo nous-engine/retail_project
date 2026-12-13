@@ -1,0 +1,13 @@
+{
+  "id": "<kaggle-username>/team29-d3-yolo26s-sku110k",
+  "title": "Team 29 D3 YOLO26s SKU-110K",
+  "code_file": "train_d3.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_internet": true,
+  "dataset_sources": [],
+  "competition_sources": [],
+  "kernel_sources": []
+}
