@@ -34,7 +34,9 @@ experiments:
   - exp_id: "d3_smoke"
     experiment_code: "D3"
     variant: "smoke"
+    tier: "mandatory"
     is_smoke: true
+    expected_split: "val"
     title: "YOLO26s dual-head check"
     model: "YOLO26s"
     config_path: "configs/d3_yolo26s.yaml"
@@ -55,7 +57,9 @@ experiments:
   - exp_id: "d2_640"
     experiment_code: "D2"
     variant: "640"
+    tier: "mandatory"
     is_smoke: false
+    expected_split: "val"
     title: "YOLO11s 640px"
     model: "YOLO11s"
     config_path: "configs/d2_yolo11s.yaml"
@@ -78,7 +82,9 @@ experiments:
   - exp_id: "d3_640"
     experiment_code: "D3"
     variant: "640"
+    tier: "mandatory"
     is_smoke: false
+    expected_split: "val"
     title: "YOLO26s 640px dual-head"
     model: "YOLO26s"
     config_path: "configs/d3_yolo26s.yaml"
@@ -102,7 +108,9 @@ experiments:
   - exp_id: "d2_1280"
     experiment_code: "D2"
     variant: "1280"
+    tier: "mandatory"
     is_smoke: false
+    expected_split: "val"
     title: "YOLO11s 1280px"
     model: "YOLO11s"
     config_path: "configs/d2_yolo11s.yaml"
@@ -126,7 +134,9 @@ experiments:
   - exp_id: "d3_1280"
     experiment_code: "D3"
     variant: "1280"
+    tier: "mandatory"
     is_smoke: false
+    expected_split: "val"
     title: "YOLO26s 1280px dual-head"
     model: "YOLO26s"
     config_path: "configs/d3_yolo26s.yaml"
@@ -151,7 +161,9 @@ experiments:
   - exp_id: "d2_tiled"
     experiment_code: "D2"
     variant: "tiled"
+    tier: "mandatory"
     is_smoke: false
+    expected_split: "val"
     title: "YOLO11s 640x640 static tiling"
     model: "YOLO11s"
     config_path: "configs/d2_yolo11s.yaml"
@@ -174,7 +186,9 @@ experiments:
   - exp_id: "d3_tiled"
     experiment_code: "D3"
     variant: "tiled"
+    tier: "mandatory"
     is_smoke: false
+    expected_split: "val"
     title: "YOLO26s 640x640 static tiling"
     model: "YOLO26s"
     config_path: "configs/d3_yolo26s.yaml"
@@ -197,7 +211,9 @@ experiments:
   - exp_id: "d4_640"
     experiment_code: "D4"
     variant: "640"
+    tier: "mandatory"
     is_smoke: false
+    expected_split: "val"
     title: "D-FINE-S Apache-2.0"
     model: "D-FINE-S"
     config_path: "configs/d4_dfine_s.yaml"
@@ -214,3 +230,79 @@ experiments:
       - "d3_smoke"
     requires_hf_push: true
     blocked_reason: "Awaiting Wave 2 DFineBackend adapter on PR #26"
+
+  - exp_id: "d4_1280"
+    experiment_code: "D4"
+    variant: "1280"
+    tier: "optional"
+    is_smoke: false
+    expected_split: "val"
+    title: "D-FINE-S 1280px commercial ablation"
+    model: "D-FINE-S"
+    config_path: "configs/d4_dfine_s.yaml"
+    imgsz: 1280
+    tiling: false
+    recommended_host: "lightning"
+    allowed_hosts:
+      - "kaggle"
+      - "lightning"
+    discouraged_hosts: []
+    expected_manifests: 1
+    expected_modes: []
+    depends_on:
+      - "d3_smoke"
+    requires_hf_push: true
+    blocked_reason: "Awaiting Wave 2 DFineBackend adapter on PR #26"
+
+  - exp_id: "d2_test_eval"
+    experiment_code: "D2"
+    variant: "test"
+    tier: "optional"
+    is_smoke: false
+    expected_split: "test"
+    title: "Locked final test-split eval of winning YOLO11s"
+    model: "YOLO11s"
+    config_path: "configs/d2_yolo11s.yaml"
+    imgsz: 1280
+    tiling: false
+    recommended_host: "kaggle"
+    allowed_hosts:
+      - "kaggle"
+      - "colab"
+      - "lightning"
+    discouraged_hosts:
+      - "colab"
+    expected_manifests: 1
+    expected_modes:
+      - "nms_auto"
+    depends_on:
+      - "d2_1280"
+    requires_hf_push: true
+    blocked_reason: "Awaiting eval-only --weights support (unlocks after val winner selection)"
+
+  - exp_id: "d3_test_eval"
+    experiment_code: "D3"
+    variant: "test"
+    tier: "optional"
+    is_smoke: false
+    expected_split: "test"
+    title: "Locked final test-split eval of winning YOLO26s"
+    model: "YOLO26s"
+    config_path: "configs/d3_yolo26s.yaml"
+    imgsz: 1280
+    tiling: false
+    recommended_host: "kaggle"
+    allowed_hosts:
+      - "kaggle"
+      - "colab"
+      - "lightning"
+    discouraged_hosts:
+      - "colab"
+    expected_manifests: 2
+    expected_modes:
+      - "nms_auto"
+      - "end2end_no_nms"
+    depends_on:
+      - "d3_1280"
+    requires_hf_push: true
+    blocked_reason: "Awaiting eval-only --weights support (unlocks after val winner selection)"
