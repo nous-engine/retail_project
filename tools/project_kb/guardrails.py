@@ -2,12 +2,24 @@
 
 from __future__ import annotations
 
+import json
 import re
+from collections.abc import MutableMapping, Sequence
+from typing import TYPE_CHECKING, Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from tools.project_kb.config import MAX_QUERY_CHARS
 from tools.project_kb.indexer import Chunk
+
+if TYPE_CHECKING:
+    from tools.project_kb.engine import ProjectKBEngine
+
+_FOLLOWUPS_TRAILER_RE = re.compile(
+    r"(?:\r?\n|\A)\s*FOLLOW_UPS\s*:\s*(.*)$",
+    re.IGNORECASE | re.DOTALL,
+)
+_CODE_FENCE_RE = re.compile(r"\A```(?:json)?\s*\n?(.*?)\n?```\s*\Z", re.DOTALL | re.IGNORECASE)
 
 _FORBIDDEN_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
@@ -64,19 +76,87 @@ class KBResponse(BaseModel):
     citations: list[Citation] = Field(default_factory=list)
     abstained: bool = False
     reason: str | None = None
+    follow_ups: list[str] = Field(default_factory=list)
+
+
+def extract_followups_from_answer(raw_answer: str) -> tuple[str, list[str]]:
+    """Strip an optional FOLLOW_UPS JSON array trailer without failing on malformed syntax."""
+    match = _FOLLOWUPS_TRAILER_RE.search(raw_answer)
+    if not match:
+        return raw_answer, []
+
+    stripped_answer = raw_answer[: match.start()].rstrip()
+    clean_answer = stripped_answer if stripped_answer else raw_answer
+    trailer = match.group(1).strip()
+    fence_match = _CODE_FENCE_RE.match(trailer)
+    if fence_match:
+        trailer = fence_match.group(1).strip()
+
+    try:
+        parsed = json.loads(trailer)
+    except json.JSONDecodeError:
+        return clean_answer, []
+
+    if not isinstance(parsed, list):
+        return clean_answer, []
+
+    extracted = [
+        " ".join(item.strip().split()) for item in parsed if isinstance(item, str) and item.strip()
+    ]
+    return clean_answer, extracted
+
+
+def _merge_followups(primary: Sequence[str], secondary: Sequence[str]) -> list[str]:
+    merged: list[str] = []
+    seen: set[str] = set()
+    for item in [*primary, *secondary]:
+        if not isinstance(item, str):
+            continue
+        cleaned = " ".join(item.strip().split())
+        if not cleaned:
+            continue
+        lowered = cleaned.lower()
+        if lowered not in seen:
+            seen.add(lowered)
+            merged.append(cleaned)
+    return merged
+
+
+def parse_kb_response_json(raw_json: str) -> KBResponse:
+    """Parse KBResponse JSON while tolerating malformed follow_ups fields."""
+    try:
+        return KBResponse.model_validate_json(raw_json)
+    except ValidationError as original_exc:
+        try:
+            payload = json.loads(raw_json)
+        except json.JSONDecodeError:
+            raise original_exc from None
+        if not isinstance(payload, dict):
+            raise original_exc
+        raw_followups = payload.get("follow_ups")
+        if isinstance(raw_followups, list):
+            safe_followups = [
+                " ".join(item.strip().split())
+                for item in raw_followups
+                if isinstance(item, str) and item.strip()
+            ]
+        else:
+            safe_followups = []
+        sanitized_payload = {**payload, "follow_ups": safe_followups}
+        return KBResponse.model_validate(sanitized_payload)
 
 
 def validate_query(query: str) -> tuple[bool, str]:
-    """Validate query length, non-emptiness, and injection/secret patterns."""
+    """Validate raw query length, non-emptiness, and injection/secret patterns."""
     if not isinstance(query, str):
         return False, "Query must be a string."
+
+    if len(query) > MAX_QUERY_CHARS:
+        return False, f"Query exceeds maximum length of {MAX_QUERY_CHARS} characters."
 
     cleaned = query.strip()
     if not cleaned:
         return False, "Please enter a non-empty question."
-
-    if len(cleaned) > MAX_QUERY_CHARS:
-        return False, f"Query exceeds maximum length of {MAX_QUERY_CHARS} characters."
 
     for pattern, reason in _FORBIDDEN_PATTERNS:
         if pattern.search(cleaned):
@@ -132,12 +212,14 @@ def _pick_best_heading_match(norm_heading: str, candidates: list[Chunk]) -> Chun
 
 def verify_and_sanitize(resp: KBResponse, retrieved: list[Chunk]) -> KBResponse:
     """Strip ungrounded citations and force abstention if no valid citations remain."""
+    clean_answer, trailer_followups = extract_followups_from_answer(resp.answer)
     if resp.abstained:
         return KBResponse(
-            answer=resp.answer,
+            answer=clean_answer,
             citations=[],
             abstained=True,
             reason=resp.reason,
+            follow_ups=[],
         )
 
     exact_lookup: dict[tuple[str, str], tuple[str, str]] = {}
@@ -172,11 +254,114 @@ def verify_and_sanitize(resp: KBResponse, retrieved: list[Chunk]) -> KBResponse:
             citations=[],
             abstained=True,
             reason=resp.reason or "No valid citations matched retrieved chunks.",
+            follow_ups=[],
         )
 
+    merged_followups = _merge_followups(resp.follow_ups, trailer_followups)
     return KBResponse(
-        answer=resp.answer,
+        answer=clean_answer,
         citations=valid_citations,
         abstained=False,
         reason=resp.reason,
+        follow_ups=merged_followups,
     )
+
+
+_TRANSIENT_ERROR_REASONS = frozenset(
+    {
+        "rate_limit",
+        "auth_error",
+        "invalid_response",
+        "daily_cap",
+        "Daily request cap exceeded.",
+    }
+)
+
+_LOCAL_ABSTENTION_REASONS = frozenset(
+    {
+        "Query must be a string.",
+        "Please enter a non-empty question.",
+        f"Query exceeds maximum length of {MAX_QUERY_CHARS} characters.",
+        "No matching chunks retrieved.",
+        "daily_cap",
+        "Daily request cap exceeded.",
+        *(reason for _, reason in _FORBIDDEN_PATTERNS),
+    }
+)
+
+
+def normalize_cache_key(pov: str, question: str) -> tuple[str, str]:
+    """Return a deterministic, case/whitespace-normalized cache key for (pov, question)."""
+    norm_pov = " ".join(pov.strip().lower().split())
+    norm_question = " ".join(question.strip().lower().split())
+    return (norm_pov, norm_question)
+
+
+def is_transient_error(response: KBResponse) -> bool:
+    """Return True when an abstained response reflects a transient or quota failure."""
+    if not response.abstained:
+        return False
+    reason = response.reason or ""
+    return reason in _TRANSIENT_ERROR_REASONS or reason.startswith("llm_error:")
+
+
+def should_cache_response(response: KBResponse) -> bool:
+    """Return True when a response may be cached for the current session."""
+    return not is_transient_error(response)
+
+
+def consumes_session_quota(response: KBResponse) -> bool:
+    """Return False for local pre-LLM abstentions that made no Gemini API call."""
+    if not response.abstained:
+        return True
+    reason = response.reason or ""
+    return reason not in _LOCAL_ABSTENTION_REASONS
+
+
+def execute_cached_query(
+    prompt: str,
+    *,
+    pov: str,
+    engine: ProjectKBEngine,
+    cache: MutableMapping[tuple[str, str], dict[str, Any]],
+    session_query_count: int,
+    session_limit: int,
+) -> tuple[KBResponse, bool, int, bool]:
+    """Execute a session-cached KB query and return (response, is_cached, new_count, limit_reached)."""
+    is_valid, err_msg = validate_query(prompt)
+    if not is_valid:
+        invalid_response = KBResponse(
+            answer=err_msg,
+            citations=[],
+            abstained=True,
+            reason=err_msg,
+            follow_ups=[],
+        )
+        return invalid_response, False, session_query_count, False
+
+    cache_key = normalize_cache_key(pov, prompt)
+    cached_payload = cache.get(cache_key)
+    if cached_payload is not None:
+        return KBResponse.model_validate(cached_payload), True, session_query_count, False
+
+    if session_query_count >= session_limit:
+        limit_response = KBResponse(
+            answer=f"Session query limit reached ({session_limit} queries).",
+            citations=[],
+            abstained=True,
+            reason="session_limit",
+            follow_ups=[],
+        )
+        return limit_response, False, session_query_count, True
+
+    if callable(getattr(engine, "ask_with_usage", None)):
+        response, quota_consumed = engine.ask_with_usage(prompt, pov=pov)
+    else:
+        response = engine.ask(prompt, pov=pov)
+        quota_consumed = consumes_session_quota(response)
+
+    new_session_query_count = session_query_count + (1 if quota_consumed else 0)
+    if should_cache_response(response):
+        cache[cache_key] = response.model_dump()
+
+    return response, False, new_session_query_count, False

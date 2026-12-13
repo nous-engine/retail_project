@@ -136,6 +136,33 @@
     "expect_abstain": false
   },
   {
+    "id": "dev-06",
+    "pov": "Teammate / Dev",
+    "question": "Why does YOLO26 end2end_no_nms require ultralytics>=8.4.225 and how does it compare with nms_auto?",
+    "expected_paths": [
+      "docs/decisions/0007-cp2-eval-harness-and-training-control-plane.md"
+    ],
+    "expect_abstain": false
+  },
+  {
+    "id": "mentor-06",
+    "pov": "Mentor / Academic",
+    "question": "How does EvalManifest v2.0.0 decouple full-curve COCO AP from Goldman AP-vs-MAE operating-point counts?",
+    "expected_paths": [
+      "docs/decisions/0007-cp2-eval-harness-and-training-control-plane.md"
+    ],
+    "expect_abstain": false
+  },
+  {
+    "id": "customer-04",
+    "pov": "Retail Stakeholder / Customer",
+    "question": "How does the standalone Training Control Plane coordinate multi-cloud GPUs via Private HF Hub while staying decoupled from Store-Ops BI?",
+    "expected_paths": [
+      "docs/decisions/0007-cp2-eval-harness-and-training-control-plane.md"
+    ],
+    "expect_abstain": false
+  },
+  {
     "id": "abstain-01",
     "pov": "Retail Stakeholder / Customer",
     "question": "What is the monsoon rainfall outlook and typhoon advisory in Kyoto?",

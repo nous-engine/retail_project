@@ -56,7 +56,7 @@ def _offline_kb_guard(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 
 
 def test_repo_indexing_and_adrs() -> None:
-    """Test 1: Indexing repo docs + ADR-0000..0006 succeeds and retrieves each expected ADR."""
+    """Test 1: Indexing repo docs + ADR-0000..0007 succeeds and retrieves each expected ADR."""
     assert "streamlit" not in sys.modules
     assert "google.genai" not in sys.modules
 
@@ -68,6 +68,7 @@ def test_repo_indexing_and_adrs() -> None:
         4: "docs/decisions/0004-hybrid-kaggle-to-python-and-hf-hub.md",
         5: "docs/decisions/0005-dpdp-privacy-and-public-repo-boundary.md",
         6: "docs/decisions/0006-inventory-invariants-and-bi-security.md",
+        7: "docs/decisions/0007-cp2-eval-harness-and-training-control-plane.md",
     }
 
     with FTS5Retriever.from_repo(REPO_ROOT) as retriever:
@@ -210,12 +211,12 @@ def test_validate_query_blocks_invalid_and_injection_queries() -> None:
 
 
 def test_kb_smoke_eval_set_valid_and_retrievable() -> None:
-    """Test 6: evals/kb_smoke.json loads cleanly with 15 valid entries and retrieves expected docs."""
+    """Test 6: evals/kb_smoke.json loads cleanly with 18 valid entries and retrieves expected docs."""
     smoke_path = REPO_ROOT / "evals" / "kb_smoke.json"
     entries = json.loads(smoke_path.read_text(encoding="utf-8"))
 
     assert isinstance(entries, list)
-    assert len(entries) == 15
+    assert len(entries) == 18
 
     retriever = FTS5Retriever.from_repo(REPO_ROOT)
     engine = ProjectKBEngine(retriever=retriever)
@@ -252,9 +253,9 @@ def test_kb_smoke_eval_set_valid_and_retrievable() -> None:
 
     assert call_llm_spy.call_count == 0
 
-    assert pov_counts["Teammate / Dev"] == 5
-    assert pov_counts["Mentor / Academic"] == 5
-    assert pov_counts["Retail Stakeholder / Customer"] == 3
+    assert pov_counts["Teammate / Dev"] == 6
+    assert pov_counts["Mentor / Academic"] == 6
+    assert pov_counts["Retail Stakeholder / Customer"] == 4
     assert abstain_count == 2
 
 

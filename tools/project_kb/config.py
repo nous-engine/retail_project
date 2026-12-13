@@ -38,7 +38,7 @@ _BASE_GROUNDING_RULES = (
     "Answer ONLY using facts explicitly present in the provided context chunks. "
     "Every claim must be supported by exact (path, heading) citations copied verbatim from the context chunks. "
     "If the provided context does not contain enough information to answer safely and accurately, "
-    "set abstained=true, citations=[], and explain briefly why. "
+    "set abstained=true, citations=[], follow_ups=[], and explain briefly why. "
     "Never invent file paths, metrics, commit SHAs, or private store details."
 )
 
