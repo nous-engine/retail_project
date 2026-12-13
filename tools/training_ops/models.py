@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 HostName = Literal["kaggle", "colab", "lightning"]
 RunStatus = Literal["not_started", "claimed", "running", "done", "failed"]
+TierName = Literal["mandatory", "optional"]
 
 SHA1_HEX_RE = re.compile(r"^[0-9a-f]{40}$")
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -111,7 +112,9 @@ class ExperimentSpec(BaseModel):
     exp_id: str = Field(min_length=2, max_length=64)
     experiment_code: str = Field(min_length=1)
     variant: str = Field(min_length=1)
+    tier: TierName = "mandatory"
     is_smoke: bool = False
+    expected_split: Literal["val", "test"] = "val"
     title: str = Field(min_length=1)
     model: str = Field(min_length=1)
     config_path: str = Field(min_length=1)
@@ -253,6 +256,7 @@ class SubmittedManifestSummary(BaseModel):
 
     mode: str = Field(min_length=1)
     split: Literal["val", "test"] = "val"
+    imgsz: int | list[int] | None = None
     map50: float = Field(ge=0.0, le=1.0)
     map50_95: float = Field(ge=0.0, le=1.0)
     best_mae: float = Field(ge=0.0)
@@ -321,3 +325,54 @@ class BoardConfig(BaseModel):
         if value is None:
             return None
         return validate_sha40(value, field_name="active_pinned_sha")
+
+
+class HostAvailability(BaseModel):
+    """Live availability and next-run recommendation for a single GPU host."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    host: HostName
+    active_runs: list[str] = Field(default_factory=list)
+    status_label: Literal["Free / Idle", "Busy"]
+    recommended_exp_id: str | None = None
+    recommendation_text: str = Field(min_length=1)
+
+
+class MissionAvailabilitySummary(BaseModel):
+    """Aggregate mission status counts and per-host GPU recommendations."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    running_count: int = Field(ge=0)
+    claimed_count: int = Field(ge=0)
+    mandatory_open_ready: int = Field(ge=0)
+    optional_open_ready: int = Field(ge=0)
+    done_count: int = Field(ge=0)
+    blocked_count: int = Field(ge=0)
+    failed_count: int = Field(ge=0)
+    hosts: dict[HostName, HostAvailability]
+
+
+class GuideStep(BaseModel):
+    """Single numbered step in a host-specific training launch guide."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    step_number: int = Field(ge=1)
+    title: str = Field(min_length=1)
+    instruction: str = Field(min_length=1)
+    code: str | None = None
+    code_language: str = "bash"
+    tip: str | None = None
+
+
+class HostRunGuide(BaseModel):
+    """Structured step-by-step launch guide for a specific cloud GPU host."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    host: HostName
+    summary: str = Field(min_length=1)
+    steps: list[GuideStep] = Field(min_length=1)
+    warnings: list[str] = Field(default_factory=list)

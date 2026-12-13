@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -14,18 +15,23 @@ import streamlit as st  # noqa: E402
 
 from tools.training_ops.catalog import (  # noqa: E402
     DEFAULT_MATRIX_PATH,
+    HOST_ORDER,
+    build_host_run_guide,
+    describe_action_button_help,
+    describe_next_step_callout,
     evaluate_dependencies,
-    get_host_warnings,
     load_experiment_matrix,
-    render_run_instructions,
     resolve_expected_split_shas,
+    summarize_mission_and_hosts,
 )
 from tools.training_ops.models import (  # noqa: E402
     BoardConfig,
     ExperimentMatrix,
     ExperimentSpec,
     HostName,
+    MissionAvailabilitySummary,
     RunState,
+    TierName,
     utc_now_iso,
     validate_https_url,
     validate_sha40,
@@ -66,22 +72,32 @@ def _get_store(matrix: ExperimentMatrix) -> BoardStore:
     return store
 
 
+_SNAPSHOT_TTL_SECONDS = 60.0
+
+
 def _load_snapshot(
     matrix: ExperimentMatrix,
     store: BoardStore,
     *,
     force_refresh: bool = False,
 ) -> tuple[dict[str, RunState], BoardConfig, str]:
-    if force_refresh or "board_snapshot" not in st.session_state:
+    now = time.monotonic()
+    cached_at = st.session_state.get("board_snapshot_at")
+    is_stale = (
+        not isinstance(cached_at, (int, float)) or (now - float(cached_at)) >= _SNAPSHOT_TTL_SECONDS
+    )
+    if force_refresh or "board_snapshot" not in st.session_state or is_stale:
         exp_ids = [exp.exp_id for exp in matrix.experiments]
         head_sha, runs, config = store.load_snapshot(exp_ids)
         st.session_state.board_snapshot = (runs, config, head_sha)
+        st.session_state.board_snapshot_at = now
     snapshot: tuple[dict[str, RunState], BoardConfig, str] = st.session_state.board_snapshot
     return snapshot
 
 
 def _invalidate_snapshot() -> None:
     st.session_state.pop("board_snapshot", None)
+    st.session_state.pop("board_snapshot_at", None)
 
 
 def _format_headline_cell(state: RunState) -> str:
@@ -91,15 +107,62 @@ def _format_headline_cell(state: RunState) -> str:
     return f"mAP@50={primary.map50:.4f}, MAE={primary.best_mae:.2f}"
 
 
+def _format_tier_badge(tier: TierName) -> str:
+    return "Mandatory" if tier == "mandatory" else "Optional"
+
+
+def _format_imgsz_cell(imgsz: int | list[int] | None) -> str:
+    if imgsz is None:
+        return "—"
+    if isinstance(imgsz, list):
+        return "×".join(str(dim) for dim in imgsz)
+    return str(imgsz)
+
+
+_HOST_DISPLAY_NAMES: dict[HostName, str] = {
+    "kaggle": "Kaggle",
+    "colab": "Google Colab",
+    "lightning": "Lightning AI",
+}
+
+
+def _render_mission_ticker(summary: MissionAvailabilitySummary) -> None:
+    c1, c2, c3, c4, c5, c6 = st.columns(6)
+    c1.metric("Running", summary.running_count)
+    c2.metric("Claimed", summary.claimed_count)
+    c3.metric("Mandatory Open", summary.mandatory_open_ready)
+    c4.metric("Optional Open", summary.optional_open_ready)
+    c5.metric("Done", summary.done_count)
+    c6.metric("Failed / Blocked", f"{summary.failed_count} / {summary.blocked_count}")
+
+    st.caption("GPU Host Availability")
+    host_cols = st.columns(len(HOST_ORDER))
+    for col, host_key in zip(host_cols, HOST_ORDER, strict=True):
+        avail = summary.hosts[host_key]
+        label = _HOST_DISPLAY_NAMES[host_key]
+        status_icon = "🟢" if avail.status_label == "Free / Idle" else "🟡"
+        with col, st.container(border=True):
+            st.markdown(f"**{label}** — {status_icon} `{avail.status_label}`")
+            st.caption(avail.recommendation_text)
+
+
 def _render_mission_board(
     matrix: ExperimentMatrix,
     runs: dict[str, RunState],
 ) -> None:
     st.subheader("CP2-2 Experiment Mission Board")
+    tier_filter = st.radio(
+        "Filter by Tier",
+        options=["All", "Mandatory", "Optional"],
+        horizontal=True,
+        key="board_tier_filter",
+    )
+
     done_count = 0
     running_count = 0
     claimed_count = 0
     open_count = 0
+    failed_count = 0
     blocked_count = 0
 
     rows: list[dict[str, str]] = []
@@ -112,10 +175,16 @@ def _render_mission_board(
             running_count += 1
         elif state.status == "claimed":
             claimed_count += 1
+        elif state.status == "failed":
+            failed_count += 1
         elif not is_ready:
             blocked_count += 1
         else:
             open_count += 1
+
+        tier_label = _format_tier_badge(spec.tier)
+        if tier_filter != "All" and tier_label != tier_filter:
+            continue
 
         display_status: str = state.status
         if state.status == "not_started" and not is_ready:
@@ -124,6 +193,7 @@ def _render_mission_board(
         rows.append(
             {
                 "Exp ID": spec.exp_id,
+                "Tier": tier_label,
                 "Model": f"{spec.model} ({spec.variant})",
                 "Status": display_status,
                 "Owner": state.owner or "—",
@@ -133,12 +203,13 @@ def _render_mission_board(
             }
         )
 
-    c1, c2, c3, c4, c5 = st.columns(5)
+    c1, c2, c3, c4, c5, c6 = st.columns(6)
     c1.metric("Done", done_count)
     c2.metric("Running", running_count)
     c3.metric("Claimed", claimed_count)
     c4.metric("Open", open_count)
-    c5.metric("Blocked", blocked_count)
+    c5.metric("Failed", failed_count)
+    c6.metric("Blocked", blocked_count)
 
     st.dataframe(rows, use_container_width=True, hide_index=True)
 
@@ -158,7 +229,10 @@ def _render_claim_wizard(
     selected_exp_id = st.selectbox(
         "Experiment",
         options=exp_options,
-        format_func=lambda eid: f"{eid} — {matrix.get_experiment(eid).title}",
+        format_func=lambda eid: (
+            f"[{_format_tier_badge(matrix.get_experiment(eid).tier)}] "
+            f"{eid} — {matrix.get_experiment(eid).title}"
+        ),
         key="wizard_exp_id",
     )
     spec = matrix.get_experiment(selected_exp_id)
@@ -191,7 +265,11 @@ def _render_claim_wizard(
         key="wizard_host",
     )
 
-    for warning in get_host_warnings(spec, selected_host):
+    launch_sha = (
+        state.pinned_sha or active_sha if state.status in {"claimed", "running"} else active_sha
+    )
+    guide = build_host_run_guide(matrix, spec, selected_host, launch_sha)
+    for warning in guide.warnings:
         st.warning(warning)
 
     is_owner = state.owner is None or state.owner == teammate
@@ -206,6 +284,15 @@ def _render_claim_wizard(
                 f"Only owner **{state.owner}** can Release or Mark Failed unless Admin override is ticked."
             )
     can_release_or_fail = is_owner or admin_override
+    button_help = describe_action_button_help(
+        state,
+        write_unlocked,
+        is_ready,
+        blockers,
+        selected_host,
+        spec,
+        can_release_or_fail,
+    )
 
     col_a, col_b, col_c = st.columns(3)
     with col_a:
@@ -213,12 +300,18 @@ def _render_claim_wizard(
             "Claim Run",
             disabled=not write_unlocked
             or not is_ready
+            or selected_host not in spec.allowed_hosts
             or state.status not in {"not_started", "failed"},
+            help=button_help["claim"],
             use_container_width=True,
         ):
-            assert selected_host in spec.allowed_hosts, (
-                f"Host {selected_host!r} is not in allowed_hosts {spec.allowed_hosts} for {spec.exp_id}"
-            )
+            if selected_host not in spec.allowed_hosts:
+                allowed = ", ".join(spec.allowed_hosts)
+                st.error(
+                    f"Host '{selected_host}' is not allowed for `{spec.exp_id}` "
+                    f"(allowed: {allowed})."
+                )
+                st.stop()
             new_state = RunState(
                 exp_id=spec.exp_id,
                 status="claimed",
@@ -248,6 +341,7 @@ def _render_claim_wizard(
             disabled=not write_unlocked
             or not is_ready
             or state.status not in {"claimed", "failed"},
+            help=button_help["running"],
             use_container_width=True,
         ):
             new_state = state.model_copy(
@@ -281,6 +375,7 @@ def _render_claim_wizard(
                 or state.status not in {"claimed", "running"}
                 or not can_release_or_fail
             ),
+            help=button_help["release"],
             use_container_width=True,
         ):
             new_state = RunState(
@@ -303,6 +398,8 @@ def _render_claim_wizard(
             except BoardStoreError as exc:
                 st.error(f"Commit failed: {exc}")
 
+    st.info(describe_next_step_callout(state, write_unlocked=write_unlocked, is_ready=is_ready))
+
     with st.expander("Mark Failed (with Error Note)"):
         error_note = st.text_input("Failure / OOM / Timeout Note", key="wizard_error_note")
         if st.button(
@@ -313,6 +410,7 @@ def _render_claim_wizard(
                 or not error_note.strip()
                 or not can_release_or_fail
             ),
+            help=button_help["failed"],
         ):
             new_state = state.model_copy(
                 update={
@@ -339,9 +437,6 @@ def _render_claim_wizard(
                 st.error(f"Commit failed: {exc}")
 
     st.divider()
-    launch_sha = (
-        state.pinned_sha or active_sha if state.status in {"claimed", "running"} else active_sha
-    )
     if (
         state.status in {"claimed", "running"}
         and state.pinned_sha
@@ -351,12 +446,15 @@ def _render_claim_wizard(
             f"Launch snippet uses claimed commit `{state.pinned_sha[:12]}` "
             f"(board active SHA is `{active_sha[:12]}`)."
         )
-    checklist, code = render_run_instructions(matrix, spec, selected_host, launch_sha)
-    st.markdown("**Setup Checklist:**")
-    for idx, item in enumerate(checklist, start=1):
-        st.markdown(f"{idx}. {item}")
-    st.markdown("**1-Click Copy Launch Snippet:**")
-    st.code(code, language="bash" if selected_host == "lightning" else "python")
+    st.markdown(f"**{guide.summary}**")
+    for step in guide.steps:
+        with st.container(border=True):
+            st.markdown(f"**Step {step.step_number}: {step.title}**")
+            st.markdown(step.instruction)
+            if step.tip:
+                st.caption(f"Tip: {step.tip}")
+            if step.code:
+                st.code(step.code, language=step.code_language)
 
 
 def _suggest_next_ready_run(
@@ -519,7 +617,10 @@ def _render_leaderboard(
     rows: list[dict[str, object]] = [
         {
             "Exp ID": cp1.exp_id,
+            "Tier": "Baseline",
             "Model": cp1.model,
+            "Split": "val",
+            "Imgsz": "640",
             "Host": cp1.host,
             "mAP@50": round(cp1.map50, 4),
             "mAP@50:95": round(cp1.map50_95, 4),
@@ -543,7 +644,10 @@ def _render_leaderboard(
             rows.append(
                 {
                     "Exp ID": f"{spec.exp_id} ({manifest.mode})",
+                    "Tier": _format_tier_badge(spec.tier),
                     "Model": spec.model,
+                    "Split": manifest.split,
+                    "Imgsz": _format_imgsz_cell(manifest.imgsz),
                     "Host": state.host or "—",
                     "mAP@50": round(manifest.map50, 4),
                     "mAP@50:95": round(manifest.map50_95, 4),
@@ -629,6 +733,9 @@ def main() -> None:
                         st.rerun()
                     except (ValueError, BoardStoreError) as exc:
                         st.error(str(exc))
+
+    mission_summary = summarize_mission_and_hosts(matrix, runs)
+    _render_mission_ticker(mission_summary)
 
     tab_board, tab_claim, tab_submit, tab_leaderboard = st.tabs(
         [
