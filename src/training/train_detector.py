@@ -7,11 +7,14 @@ import csv
 import hashlib
 import json
 import logging
+import math
 import os
 import random
 import re
 import subprocess
+import sys
 import tempfile
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -36,6 +39,13 @@ from src.evaluation.detection_eval import (
     run_goldman_sweep,
     write_eval_manifest,
 )
+from src.inference.tiling import (
+    StaticTileSlicer,
+    TileDetection,
+    detections_to_predicted_boxes,
+    export_yolo_predictions_dir,
+    load_static_image_bgr,
+)
 from src.training.config import DetectorTrainConfig, NmsMode, load_train_config
 
 if TYPE_CHECKING:
@@ -48,11 +58,20 @@ _COMMIT_SHA_RE = re.compile(r"(?:^|/)([0-9a-f]{40})(?:$|[/?#])")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _END2END_MAX_DET = 300
 _ULTRALYTICS_MIN_DUAL_HEAD_VERSION = (8, 4, 225)
+_ALLOWED_BENCHMARK_DATASETS_FOR_TILING: frozenset[str] = frozenset({"sku110k"})
+_VALID_IMAGE_SUFFIXES: frozenset[str] = frozenset(
+    {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
+)
 _DEFAULT_SPLITS_CSV = Path(__file__).resolve().parents[2] / "data" / "manifests" / "splits.csv"
 _DFINE_NOT_IMPLEMENTED_MSG = (
     "DFineBackend real training/inference and 6-field YOLO exporter are scheduled for "
     "CP2-2 (#18); configs/d4_dfine_s.yaml and --dry-run remain supported."
 )
+
+
+def _is_valid_xyxy_box(x1: float, y1: float, x2: float, y2: float) -> bool:
+    """Return True when pixel xyxy coordinates are finite and have positive width and height."""
+    return all(math.isfinite(coord) for coord in (x1, y1, x2, y2)) and x2 > x1 and y2 > y1
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,10 +137,11 @@ def seed_everything(seed: int) -> None:
 
 def get_git_sha(repo_dir: Path | None = None) -> str:
     """Return current git HEAD SHA or 'unknown' when git metadata is unavailable."""
+    resolved_repo = repo_dir if repo_dir is not None else Path(__file__).resolve().parents[2]
     try:
         res = subprocess.run(
             ["git", "rev-parse", "HEAD"],
-            cwd=repo_dir,
+            cwd=resolved_repo,
             check=True,
             capture_output=True,
             text=True,
@@ -241,9 +261,141 @@ def _resolve_split_shas(
         split=split,
         splits_csv=splits_csv,
     )
-    if counts_match:
+
+    expected_label_sha = (matched_row.get("label_sha256") or "").strip()
+    labels_match = True
+    if expected_label_sha:
+        if not _SHA256_HEX_RE.fullmatch(expected_label_sha):
+            logger.warning(
+                "Invalid label_sha256 %r for split %r in %s; falling back to content SHA-256.",
+                expected_label_sha,
+                split,
+                splits_csv,
+            )
+            labels_match = False
+        elif data_yaml.is_file():
+            from src.data.audit_sku110k import compute_labels_dir_sha256
+
+            try:
+                _, labels_dir = _resolve_split_dirs(data_yaml, split)
+                actual_label_sha = compute_labels_dir_sha256(labels_dir)
+            except (FileNotFoundError, ValueError) as exc:
+                logger.warning(
+                    "Unable to verify label_sha256 for split %r from %s (%s); "
+                    "falling back to content SHA-256.",
+                    split,
+                    data_yaml,
+                    exc,
+                )
+                labels_match = False
+            else:
+                if actual_label_sha != expected_label_sha:
+                    logger.warning(
+                        "Mounted split %r has label_sha256=%s vs %s in %s; falling back to content SHA-256.",
+                        split,
+                        actual_label_sha,
+                        expected_label_sha,
+                        splits_csv,
+                    )
+                    labels_match = False
+
+    if counts_match and labels_match:
         return split_sha, content_sha
     return content_sha, content_sha
+
+
+def _parse_manifest_int(
+    row: Mapping[str, str],
+    column: str,
+    *,
+    split: str,
+    splits_csv: Path,
+) -> int:
+    raw_value = (row.get(column) or "").strip()
+    if not raw_value:
+        raise ValueError(f"Missing {column!r} for split {split!r} in {splits_csv}")
+    try:
+        return int(raw_value)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid integer {raw_value!r} for column {column!r} (split={split!r}) in {splits_csv}"
+        ) from exc
+
+
+def validate_splits_manifest_entry(
+    data_yaml: Path,
+    ground_truths: Sequence[GroundTruthImage],
+    *,
+    split: str,
+    dataset_name: str = "sku110k",
+    splits_csv_path: Path | None = None,
+) -> str:
+    """Strictly validate splits.csv counts, clipped_box_count, and label_sha256."""
+    splits_csv = splits_csv_path if splits_csv_path is not None else _DEFAULT_SPLITS_CSV
+    if not splits_csv.is_file():
+        raise FileNotFoundError(f"splits.csv not found: {splits_csv}")
+
+    matched_row: dict[str, str] | None = None
+    with splits_csv.open("r", encoding="utf-8", newline="") as fh:
+        for row in csv.DictReader(fh):
+            if (row.get("split") or "").strip() != split:
+                continue
+            if "dataset" in row and (row.get("dataset") or "").strip() != dataset_name:
+                continue
+            matched_row = row
+            break
+
+    if matched_row is None:
+        raise ValueError(f"Split {split!r} (dataset={dataset_name!r}) missing from {splits_csv}")
+
+    split_sha = (matched_row.get("split_sha256") or "").strip()
+    if not _SHA256_HEX_RE.fullmatch(split_sha):
+        raise ValueError(f"Invalid split_sha256 {split_sha!r} for split {split!r} in {splits_csv}")
+
+    expected_imgs = _parse_manifest_int(
+        matched_row, "image_count", split=split, splits_csv=splits_csv
+    )
+    if len(ground_truths) != expected_imgs:
+        raise ValueError(
+            f"image_count mismatch for split {split!r}: actual={len(ground_truths)} vs {expected_imgs}"
+        )
+
+    expected_boxes = _parse_manifest_int(
+        matched_row, "valid_box_count", split=split, splits_csv=splits_csv
+    )
+    actual_boxes = sum(len(gt.boxes) for gt in ground_truths)
+    if actual_boxes != expected_boxes:
+        raise ValueError(
+            f"valid_box_count mismatch for split {split!r}: actual={actual_boxes} vs {expected_boxes}"
+        )
+
+    raw_clipped = (matched_row.get("clipped_box_count") or "").strip()
+    if raw_clipped:
+        clipped_count = _parse_manifest_int(
+            matched_row, "clipped_box_count", split=split, splits_csv=splits_csv
+        )
+        if clipped_count < 0 or clipped_count > expected_boxes:
+            raise ValueError(
+                f"Invalid clipped_box_count={clipped_count} for split {split!r} (valid={expected_boxes})"
+            )
+
+    expected_label_sha = (matched_row.get("label_sha256") or "").strip()
+    if expected_label_sha:
+        if not _SHA256_HEX_RE.fullmatch(expected_label_sha):
+            raise ValueError(
+                f"Invalid label_sha256 {expected_label_sha!r} for split {split!r} in {splits_csv}"
+            )
+        from src.data.audit_sku110k import compute_labels_dir_sha256
+
+        _, labels_dir = _resolve_split_dirs(data_yaml, split)
+        actual_label_sha = compute_labels_dir_sha256(labels_dir)
+        if actual_label_sha != expected_label_sha:
+            raise ValueError(
+                f"label_sha256 mismatch for split {split!r}: "
+                f"actual={actual_label_sha} vs {expected_label_sha}"
+            )
+
+    return split_sha
 
 
 def compute_split_manifest_sha256(
@@ -354,10 +506,11 @@ class UltralyticsBackend:
         config: DetectorTrainConfig,
         *,
         nms_mode: NmsMode,
+        imgsz_override: int | tuple[int, int] | None = None,
     ) -> dict[str, Any]:
         """Build Ultralytics model.predict kwargs for nms_auto vs. end2end_no_nms."""
         base: dict[str, Any] = {
-            "imgsz": config.imgsz,
+            "imgsz": imgsz_override if imgsz_override is not None else config.imgsz,
             "conf": config.ultralytics.predict_conf_floor,
             "device": config.ultralytics.device,
             "verbose": False,
@@ -382,6 +535,11 @@ class UltralyticsBackend:
         """Train an Ultralytics YOLO model and preserve unfused best.pt weights."""
         import ultralytics
         from ultralytics import YOLO
+
+        _verify_cuda_if_requested(
+            config,
+            import_torch_if_missing=getattr(ultralytics, "__file__", None) is not None,
+        )
 
         if "end2end_no_nms" in config.ultralytics.nms_modes:
             self._check_ultralytics_version_for_dual_head(
@@ -434,6 +592,62 @@ class UltralyticsBackend:
             extra["last_pt"] = last_pt
         return TrainArtifacts(checkpoint_path=best_pt, output_dir=run_dir, extra_paths=extra)
 
+    @staticmethod
+    def _extract_valid_boxes(
+        result: Any,
+    ) -> tuple[list[tuple[float, float, float, float, float, int]], int]:
+        """Extract finite, positive-area raw detections and count degenerate ones."""
+        boxes_obj = getattr(result, "boxes", None)
+        valid: list[tuple[float, float, float, float, float, int]] = []
+        dropped = 0
+        if boxes_obj is not None and len(boxes_obj) > 0:
+            xyxy_list = boxes_obj.xyxy.cpu().tolist()
+            conf_list = boxes_obj.conf.cpu().tolist()
+            cls_list = boxes_obj.cls.cpu().tolist()
+            for coords, score, cls_raw in zip(xyxy_list, conf_list, cls_list, strict=True):
+                x1 = float(coords[0])
+                y1 = float(coords[1])
+                x2 = float(coords[2])
+                y2 = float(coords[3])
+                if not _is_valid_xyxy_box(x1, y1, x2, y2):
+                    dropped += 1
+                    continue
+                valid.append((x1, y1, x2, y2, float(score), int(cls_raw)))
+        return valid, dropped
+
+    @classmethod
+    def _extract_result_tile_detections(cls, result: Any) -> tuple[list[TileDetection], int]:
+        valid_rows, dropped = cls._extract_valid_boxes(result)
+        return (
+            [
+                TileDetection(
+                    x1=x1,
+                    y1=y1,
+                    x2=x2,
+                    y2=y2,
+                    score=score,
+                    class_id=class_id,
+                )
+                for x1, y1, x2, y2, score, class_id in valid_rows
+            ],
+            dropped,
+        )
+
+    @staticmethod
+    def _warn_dropped_degenerate_boxes(
+        dropped_count: int,
+        image_count: int,
+        nms_mode: NmsMode,
+    ) -> None:
+        if dropped_count > 0:
+            logger.warning(
+                "Dropped %d degenerate raw Ultralytics box prediction(s) "
+                "(non-finite or non-positive width/height) across %d image(s) [nms_mode=%s].",
+                dropped_count,
+                image_count,
+                nms_mode,
+            )
+
     def predict(
         self,
         config: DetectorTrainConfig,
@@ -443,6 +657,17 @@ class UltralyticsBackend:
         nms_mode: NmsMode = "nms_auto",
     ) -> list[ImagePrediction]:
         """Run Ultralytics prediction on images using the unfused checkpoint."""
+        if (
+            config.tiling.enabled
+            and config.dataset_name not in _ALLOWED_BENCHMARK_DATASETS_FOR_TILING
+        ):
+            raise ValueError(
+                f"Tiled inference with source_policy='public_benchmark_exempt' is restricted to "
+                f"public benchmark datasets {sorted(_ALLOWED_BENCHMARK_DATASETS_FOR_TILING)}, got "
+                f"dataset_name={config.dataset_name!r}. Live or private store images must first be "
+                "sanitized via src.data.privacy.FacePrivacyFilter."
+            )
+
         import ultralytics
         from ultralytics import YOLO
 
@@ -452,10 +677,68 @@ class UltralyticsBackend:
             )
 
         model: UltralyticsYOLO = YOLO(str(artifacts.checkpoint_path))
-        predict_kwargs = self.build_predict_kwargs(config, nms_mode=nms_mode)
-
         ordered_ids = sorted(image_paths)
         chunk_size = max(1, min(config.batch, 16))
+        dropped_degenerate_boxes = 0
+        progress = _EvalProgressTracker(nms_mode, len(ordered_ids))
+
+        if config.tiling.enabled:
+            tile_w, tile_h = config.tiling.tile_size
+            tile_imgsz: int | tuple[int, int] = tile_w if tile_w == tile_h else (tile_h, tile_w)
+            predict_kwargs = self.build_predict_kwargs(
+                config,
+                nms_mode=nms_mode,
+                imgsz_override=tile_imgsz,
+            )
+            effective_max_det = int(predict_kwargs["max_det"])
+            slicer = StaticTileSlicer(
+                tile_size=config.tiling.tile_size,
+                overlap_ratio=config.tiling.overlap_ratio,
+                merge_iou=config.tiling.merge_iou,
+                max_det=effective_max_det,
+            )
+
+            def _predict_tile_batch(
+                crops: Sequence[np.ndarray],
+            ) -> list[list[TileDetection]]:
+                nonlocal dropped_degenerate_boxes
+                results = list(model.predict(source=list(crops), stream=True, **predict_kwargs))
+                if len(results) != len(crops):
+                    raise RuntimeError(
+                        f"Ultralytics tiled predict returned {len(results)} result(s) "
+                        f"for {len(crops)} tile(s)"
+                    )
+                batch_dets: list[list[TileDetection]] = []
+                for res in results:
+                    tile_dets, dropped = self._extract_result_tile_detections(res)
+                    dropped_degenerate_boxes += dropped
+                    batch_dets.append(tile_dets)
+                return batch_dets
+
+            tiled_predictions: list[ImagePrediction] = []
+            for idx, image_id in enumerate(ordered_ids, start=1):
+                image_bgr = load_static_image_bgr(
+                    image_paths[image_id], source_policy="public_benchmark_exempt"
+                )
+                merged = slicer.predict(
+                    image_bgr,
+                    tile_batch_predictor=_predict_tile_batch,
+                    batch_size=chunk_size,
+                    input_mode="static_photo",
+                )
+                tiled_predictions.append(
+                    ImagePrediction(
+                        image_id=image_id,
+                        boxes=detections_to_predicted_boxes(merged),
+                    )
+                )
+                progress.update(idx)
+            self._warn_dropped_degenerate_boxes(
+                dropped_degenerate_boxes, len(ordered_ids), nms_mode
+            )
+            return tiled_predictions
+
+        predict_kwargs = self.build_predict_kwargs(config, nms_mode=nms_mode)
         predictions: list[ImagePrediction] = []
         for start in range(0, len(ordered_ids), chunk_size):
             chunk_ids = ordered_ids[start : start + chunk_size]
@@ -467,24 +750,22 @@ class UltralyticsBackend:
                     f"for {len(chunk_ids)} input image(s)"
                 )
             for image_id, result in zip(chunk_ids, chunk_results, strict=True):
-                boxes_obj = getattr(result, "boxes", None)
-                pred_boxes: list[PredictedBox] = []
-                if boxes_obj is not None and len(boxes_obj) > 0:
-                    xyxy_list = boxes_obj.xyxy.cpu().tolist()
-                    conf_list = boxes_obj.conf.cpu().tolist()
-                    cls_list = boxes_obj.cls.cpu().tolist()
-                    for coords, score, cls_raw in zip(xyxy_list, conf_list, cls_list, strict=True):
-                        pred_boxes.append(
-                            PredictedBox(
-                                x1=float(coords[0]),
-                                y1=float(coords[1]),
-                                x2=float(coords[2]),
-                                y2=float(coords[3]),
-                                score=float(score),
-                                class_id=int(cls_raw),
-                            )
-                        )
+                valid_rows, dropped = self._extract_valid_boxes(result)
+                dropped_degenerate_boxes += dropped
+                pred_boxes = [
+                    PredictedBox(
+                        x1=x1,
+                        y1=y1,
+                        x2=x2,
+                        y2=y2,
+                        score=score,
+                        class_id=class_id,
+                    )
+                    for x1, y1, x2, y2, score, class_id in valid_rows
+                ]
                 predictions.append(ImagePrediction(image_id=image_id, boxes=pred_boxes))
+            progress.update(start + len(chunk_ids))
+        self._warn_dropped_degenerate_boxes(dropped_degenerate_boxes, len(ordered_ids), nms_mode)
         return predictions
 
 
@@ -695,6 +976,134 @@ def _resolve_manifest_path(
     )
 
 
+class _EvalProgressTracker:
+    """Emit throttled flushed evaluation progress lines across chunks or tiled images."""
+
+    def __init__(
+        self,
+        mode: str,
+        total: int,
+        *,
+        image_interval: int = 25,
+        time_interval_s: float = 15.0,
+    ) -> None:
+        self._mode = mode
+        self._total = total
+        self._image_interval = image_interval
+        self._time_interval_s = time_interval_s
+        self._start_t = time.monotonic()
+        self._last_log_t = self._start_t
+        self._last_log_done = 0
+
+    def update(self, done: int) -> None:
+        """Emit progress if interval elapsed or final image reached."""
+        if self._total <= 0:
+            return
+        now = time.monotonic()
+        if (
+            done >= self._total
+            or (done - self._last_log_done) >= self._image_interval
+            or (now - self._last_log_t) >= self._time_interval_s
+        ):
+            elapsed = now - self._start_t
+            pct = (100.0 * done) / float(self._total)
+            eta = (elapsed * (self._total - done) / float(done)) if 0 < done < self._total else 0.0
+            print(
+                f"[EVAL {self._mode}] {done}/{self._total} images ({pct:.1f}%) | "
+                f"elapsed={elapsed:.1f}s | eta={eta:.1f}s",
+                flush=True,
+            )
+            self._last_log_t = now
+            self._last_log_done = done
+
+
+def _requests_cuda_device(device: str) -> bool:
+    """Return True when an Ultralytics device string targets CUDA GPU(s)."""
+    normalized = str(device).strip().lower()
+    return normalized not in {"", "cpu", "mps"}
+
+
+def _verify_cuda_if_requested(
+    config: DetectorTrainConfig,
+    *,
+    import_torch_if_missing: bool = False,
+) -> None:
+    """Fail fast when CUDA is requested and loaded PyTorch reports no CUDA device."""
+    if config.backend != "ultralytics" or not _requests_cuda_device(config.ultralytics.device):
+        return
+    torch_mod: Any = sys.modules.get("torch")
+    if torch_mod is None and import_torch_if_missing:
+        try:
+            import torch as imported_torch
+
+            torch_mod = imported_torch
+        except ImportError:
+            torch_mod = None
+    if torch_mod is not None and not bool(torch_mod.cuda.is_available()):
+        raise RuntimeError(
+            f"CUDA device {config.ultralytics.device!r} requested for {config.run_id}, "
+            "but torch.cuda.is_available() returned False."
+        )
+
+
+def _emit_stage(stage_num: int, total_stages: int, label: str, t0: float) -> None:
+    """Emit a single-line flushed stage banner with elapsed wall-clock seconds."""
+    elapsed = time.monotonic() - t0
+    print(f"[STAGE {stage_num}/{total_stages}] {label} (elapsed={elapsed:.1f}s)", flush=True)
+
+
+def preflight_training(
+    config: DetectorTrainConfig,
+    *,
+    data_yaml: Path | None,
+    push_hf: bool = False,
+    strict_splits: bool = False,
+    repo_dir: Path | None = None,
+    git_sha: str | None = None,
+    verify_cuda: bool = False,
+) -> str:
+    """Run fast-fail (<2s) preflight checks and print flushed configuration summary."""
+    resolved_git_sha = git_sha if git_sha is not None else get_git_sha(repo_dir=repo_dir)
+    resolved_modes = [m.mode_name for m in _resolve_eval_modes_and_sweeps(config)]
+    print(
+        f"[PREFLIGHT] run_id={config.run_id} | imgsz={config.imgsz} | "
+        f"tiling={config.tiling.enabled} | nms_modes={resolved_modes} | "
+        f"strict_splits={strict_splits} | push_hf={push_hf} | git_sha={resolved_git_sha}",
+        flush=True,
+    )
+
+    if push_hf and resolved_git_sha == "unknown":
+        raise RuntimeError(
+            "Refusing to push artifacts to HF Hub with git_sha='unknown'; "
+            "pass a valid git repository via repo_dir."
+        )
+
+    if data_yaml is not None:
+        if not data_yaml.is_file():
+            raise FileNotFoundError(f"Dataset YAML not found: {data_yaml}")
+        val_images_dir, val_labels_dir = _resolve_split_dirs(data_yaml, "val")
+        val_image_count = sum(
+            1
+            for p in val_images_dir.iterdir()
+            if p.is_file() and p.suffix.lower() in _VALID_IMAGE_SUFFIXES
+        )
+        if val_image_count == 0:
+            raise ValueError(f"Validation images directory is empty: {val_images_dir}")
+        val_label_count = sum(
+            1 for p in val_labels_dir.iterdir() if p.is_file() and p.suffix.lower() == ".txt"
+        )
+        if val_label_count == 0:
+            raise ValueError(f"Validation labels directory is empty: {val_labels_dir}")
+        print(
+            f"[PREFLIGHT] dataset_yaml={data_yaml} | val_images={val_image_count} | "
+            f"val_labels={val_label_count}",
+            flush=True,
+        )
+
+    _verify_cuda_if_requested(config, import_torch_if_missing=verify_cuda)
+    return resolved_git_sha
+
+
 def run_training_pipeline(
     config: DetectorTrainConfig,
     *,
@@ -703,14 +1112,27 @@ def run_training_pipeline(
     manifest_out: Path,
     push_hf: bool = False,
     require_mlflow: bool = False,
+    strict_splits: bool = False,
+    splits_csv_path: Path | None = None,
+    repo_dir: Path | None = None,
     backend: DetectorBackend | None = None,
     ground_truths: Sequence[GroundTruthImage] | None = None,
+    verify_cuda: bool = False,
 ) -> list[EvalManifest]:
     """Run deterministic detector training, Goldman sweep evaluation, and manifest emission."""
-    if config.tiling.enabled:
-        raise NotImplementedError("Static-photo tiling ablation is scheduled for CP2-2 (#18)")
     if require_mlflow and not config.mlflow.enabled:
         raise ValueError("--require-mlflow cannot be combined with mlflow.enabled=false")
+
+    pipeline_t0 = time.monotonic()
+    _emit_stage(1, 5, "Preflight & split verification", pipeline_t0)
+    git_sha = preflight_training(
+        config,
+        data_yaml=data_yaml if ground_truths is None else None,
+        push_hf=push_hf,
+        strict_splits=strict_splits,
+        repo_dir=repo_dir,
+        verify_cuda=verify_cuda,
+    )
 
     seed_everything(config.seed)
     active_backend = backend if backend is not None else _select_backend(config)
@@ -721,13 +1143,25 @@ def run_training_pipeline(
         loaded_gts = list(ground_truths)
         image_paths = {gt.image_id: Path(f"{gt.image_id}.jpg") for gt in loaded_gts}
 
-    split_sha, split_content_sha = _resolve_split_shas(
-        data_yaml,
-        loaded_gts,
-        split=config.split,
-        dataset_name=config.dataset_name,
-    )
-    git_sha = get_git_sha()
+    if strict_splits:
+        split_sha = validate_splits_manifest_entry(
+            data_yaml,
+            loaded_gts,
+            split=config.split,
+            dataset_name=config.dataset_name,
+            splits_csv_path=splits_csv_path,
+        )
+        split_content_sha = _compute_split_content_sha256(data_yaml, loaded_gts)
+    else:
+        split_sha, split_content_sha = _resolve_split_shas(
+            data_yaml,
+            loaded_gts,
+            split=config.split,
+            dataset_name=config.dataset_name,
+            splits_csv_path=splits_csv_path,
+        )
+
+    _emit_stage(2, 5, "Training detector", pipeline_t0)
     artifacts = active_backend.train(config, data_yaml, output_dir)
 
     resolved_modes = _resolve_eval_modes_and_sweeps(config)
@@ -742,13 +1176,26 @@ def run_training_pipeline(
         ]
     ] = []
 
+    image_sizes = {gt.image_id: (gt.width, gt.height) for gt in loaded_gts}
+    conf_floor = config.ultralytics.predict_conf_floor if config.backend == "ultralytics" else 0.0
+
     for resolved in resolved_modes:
+        _emit_stage(3, 5, f"Running evaluation predictions ({resolved.mode_name})", pipeline_t0)
         predictions = active_backend.predict(
             config,
             artifacts,
             image_paths,
             nms_mode=resolved.predict_nms_mode,
         )
+        if config.tiling.enabled:
+            preds_dir = artifacts.output_dir / f"predictions_{resolved.mode_name}"
+            export_yolo_predictions_dir(
+                predictions,
+                image_sizes,
+                preds_dir,
+                conf_floor=conf_floor,
+            )
+
         effective_max_det = resolved.max_det
         truncated_gt_images = sum(1 for gt in loaded_gts if len(gt.boxes) > effective_max_det)
         pred_hit_max_det_cap_images = sum(
@@ -763,6 +1210,12 @@ def run_training_pipeline(
                 effective_max_det,
             )
 
+        _emit_stage(
+            4,
+            5,
+            f"Goldman AP-vs-MAE sweep & manifest export ({resolved.mode_name})",
+            pipeline_t0,
+        )
         sweep = run_goldman_sweep(
             loaded_gts,
             predictions,
@@ -788,6 +1241,7 @@ def run_training_pipeline(
             )
         )
 
+    _emit_stage(5, 5, "Finalizing artifacts & HF Hub push", pipeline_t0)
     hf_weight_ref: str | None = None
     if push_hf and config.hf_hub.push_weights:
         remote_weight = f"{config.hf_hub.remote_dir.rstrip('/')}/{config.run_id}/{artifacts.checkpoint_path.name}"
@@ -829,6 +1283,9 @@ def run_training_pipeline(
             inference_params={
                 "backend": config.backend,
                 "imgsz": config.imgsz,
+                "effective_imgsz": list(config.tiling.tile_size)
+                if config.tiling.enabled
+                else config.imgsz,
                 "nms_mode": resolved.mode_name,
                 "predict_nms_arg": (
                     False if resolved.predict_nms_mode == "end2end_no_nms" else None
@@ -847,6 +1304,21 @@ def run_training_pipeline(
                 "save_unfused": config.ultralytics.save_unfused
                 if config.backend == "ultralytics"
                 else False,
+                "tiling_enabled": config.tiling.enabled,
+                "tiling_input_mode": "static_photo" if config.tiling.enabled else None,
+                "tiling_tile_size": list(config.tiling.tile_size)
+                if config.tiling.enabled
+                else None,
+                "tiling_overlap_ratio": config.tiling.overlap_ratio
+                if config.tiling.enabled
+                else None,
+                "tiling_merge_iou": config.tiling.merge_iou if config.tiling.enabled else None,
+                "tiling_cross_tile_fusion": (
+                    f"greedy_nms@{config.tiling.merge_iou}" if config.tiling.enabled else None
+                ),
+                "is_strictly_nms_free": (
+                    resolved.predict_nms_mode == "end2end_no_nms" and not config.tiling.enabled
+                ),
                 "split_content_sha256": split_content_sha,
             },
             headline_metrics=headline_metrics,
@@ -877,6 +1349,7 @@ def build_execution_plan(
     output_dir: Path,
     manifest_out: Path,
     push_hf: bool,
+    strict_splits: bool = False,
 ) -> dict[str, Any]:
     """Build a structured dry-run execution plan without running training."""
     resolved_modes = _resolve_eval_modes_and_sweeps(config)
@@ -890,6 +1363,7 @@ def build_execution_plan(
         "split": config.split,
         "seed": config.seed,
         "imgsz": config.imgsz,
+        "effective_imgsz": list(config.tiling.tile_size) if config.tiling.enabled else config.imgsz,
         "epochs": config.epochs,
         "batch": config.batch,
         "nms_modes": [m.mode_name for m in resolved_modes],
@@ -907,7 +1381,16 @@ def build_execution_plan(
         "output_dir": str(output_dir),
         "manifest_out": str(manifest_out),
         "push_hf": push_hf,
+        "strict_splits": strict_splits,
         "hf_repo_id": config.hf_hub.repo_id,
+        "tiling": config.tiling.model_dump(),
+        "tiling_cross_tile_fusion": (
+            f"greedy_nms@{config.tiling.merge_iou}" if config.tiling.enabled else None
+        ),
+        "is_strictly_nms_free": all(
+            m.predict_nms_mode == "end2end_no_nms" and not config.tiling.enabled
+            for m in resolved_modes
+        ),
         "goldman_sweep": {
             "conf_thresholds": config.eval_sweep.conf_thresholds,
             "iou_thresholds": resolved_modes[0].iou_thresholds
@@ -961,6 +1444,18 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Fail instead of warning if mlflow is not installed.",
     )
+    parser.add_argument(
+        "--strict-splits",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Fail closed unless splits.csv counts and label_sha256 match.",
+    )
+    parser.add_argument(
+        "--splits-csv",
+        type=Path,
+        default=None,
+        help="Optional override path to splits.csv manifest.",
+    )
     return parser
 
 
@@ -977,6 +1472,7 @@ def main(argv: list[str] | None = None) -> int:
             output_dir=args.output_dir,
             manifest_out=args.manifest_out,
             push_hf=bool(args.push_hf),
+            strict_splits=bool(args.strict_splits),
         )
         print(json.dumps(plan, indent=2))
         return 0
@@ -991,6 +1487,8 @@ def main(argv: list[str] | None = None) -> int:
         manifest_out=args.manifest_out,
         push_hf=bool(args.push_hf),
         require_mlflow=bool(args.require_mlflow),
+        strict_splits=bool(args.strict_splits),
+        splits_csv_path=args.splits_csv,
     )
     for manifest in manifests:
         logger.info(

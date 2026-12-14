@@ -37,9 +37,9 @@ eval_sweep:
 
 tiling:
   enabled: false
-  tile_size: 640
+  tile_size: [640, 640]
   overlap_ratio: 0.2
-  nms_iou_threshold: 0.5
+  merge_iou: 0.9  # Matches iou=0.90 per-tile NMS threshold so Goldman sweeps over 0.45..0.70 are not pre-clipped.
 
 mlflow:
   enabled: true

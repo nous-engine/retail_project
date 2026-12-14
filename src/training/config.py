@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -110,14 +110,46 @@ class EvalSweepConfig(BaseModel):
 
 
 class TilingConfig(BaseModel):
-    """Optional SAHI-style high-res shelf tiling settings."""
+    """Optional SAHI-style high-res static-photo shelf tiling settings."""
 
     model_config = ConfigDict(extra="forbid")
 
     enabled: bool = False
-    tile_size: int = Field(default=640, ge=128)
+    tile_size: tuple[int, int] = (640, 640)
     overlap_ratio: float = Field(default=0.2, ge=0.0, lt=0.9)
-    nms_iou_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
+    merge_iou: float = Field(default=0.5, ge=0.0, le=1.0)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_legacy_nms_iou(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "nms_iou_threshold" in data and "merge_iou" not in data:
+            copied = dict(data)
+            copied["merge_iou"] = copied.pop("nms_iou_threshold")
+            return copied
+        return data
+
+    @field_validator("tile_size", mode="before")
+    @classmethod
+    def _validate_tile_size(cls, value: Any) -> tuple[int, int]:
+        if isinstance(value, bool):
+            raise ValueError("tile_size cannot be a boolean")
+        if isinstance(value, int):
+            pair = (value, value)
+        elif isinstance(value, (list, tuple)) and len(value) == 2:
+            w, h = value
+            if (
+                isinstance(w, bool)
+                or isinstance(h, bool)
+                or not isinstance(w, int)
+                or not isinstance(h, int)
+            ):
+                raise ValueError(f"tile_size elements must be integers, got {value!r}")
+            pair = (w, h)
+        else:
+            raise ValueError(f"tile_size must be an int or (w, h) pair, got {value!r}")
+        if pair[0] < 128 or pair[1] < 128:
+            raise ValueError(f"tile_size dimensions must be >= 128, got {pair!r}")
+        return pair
 
 
 class MlflowConfig(BaseModel):
@@ -176,6 +208,20 @@ class DetectorTrainConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_backend_alignment(self) -> DetectorTrainConfig:
+        if self.tiling.enabled and self.backend != "ultralytics":
+            raise ValueError(
+                f"tiling.enabled=True is only supported for backend='ultralytics' "
+                f"(got backend={self.backend!r})"
+            )
+        if (
+            self.tiling.enabled
+            and self.backend == "ultralytics"
+            and "end2end_no_nms" in self.ultralytics.nms_modes
+        ):
+            raise ValueError(
+                "tiling.enabled=True cannot be combined with ultralytics.nms_modes='end2end_no_nms' "
+                "because cross-tile greedy NMS contradicts end2end_no_nms."
+            )
         if self.backend == "dfine":
             if self.eval_sweep.headline_iou is not None:
                 raise ValueError(

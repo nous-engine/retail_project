@@ -9,6 +9,7 @@ import sys
 from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
@@ -368,6 +369,77 @@ def test_negative_config_validation() -> None:
             }
         )
 
+    # TilingConfig negative validators and legacy nms_iou_threshold coercion
+    with pytest.raises(ValidationError, match="boolean"):
+        DetectorTrainConfig.model_validate(
+            {
+                "experiment_id": "D2",
+                "run_id": "bad_tile_bool",
+                "backend": "ultralytics",
+                "model_name": "yolo11s.pt",
+                "tiling": {"tile_size": True},
+            }
+        )
+
+    with pytest.raises(ValidationError, match=">= 128"):
+        DetectorTrainConfig.model_validate(
+            {
+                "experiment_id": "D2",
+                "run_id": "bad_tile_small",
+                "backend": "ultralytics",
+                "model_name": "yolo11s.pt",
+                "tiling": {"tile_size": [64, 640]},
+            }
+        )
+
+    with pytest.raises(ValidationError, match="pair"):
+        DetectorTrainConfig.model_validate(
+            {
+                "experiment_id": "D2",
+                "run_id": "bad_tile_3tuple",
+                "backend": "ultralytics",
+                "model_name": "yolo11s.pt",
+                "tiling": {"tile_size": [640, 640, 3]},
+            }
+        )
+
+    coerced_cfg = DetectorTrainConfig.model_validate(
+        {
+            "experiment_id": "D2",
+            "run_id": "legacy_tile_iou",
+            "backend": "ultralytics",
+            "model_name": "yolo11s.pt",
+            "tiling": {"enabled": True, "nms_iou_threshold": 0.75},
+        }
+    )
+    assert coerced_cfg.tiling.merge_iou == pytest.approx(0.75)
+
+    # Reject tiling.enabled=True on non-ultralytics backends (e.g. D-FINE)
+    with pytest.raises(ValidationError, match="backend='ultralytics'"):
+        DetectorTrainConfig.model_validate(
+            {
+                "experiment_id": "D4",
+                "run_id": "bad_dfine_tiling",
+                "backend": "dfine",
+                "model_name": "dfine_s_obj2coco",
+                "eval_sweep": {"headline_iou": None, "iou_thresholds": [None]},
+                "tiling": {"enabled": True},
+            }
+        )
+
+    # Reject tiling.enabled=True combined with end2end_no_nms
+    with pytest.raises(ValidationError, match="cross-tile greedy NMS contradicts end2end_no_nms"):
+        DetectorTrainConfig.model_validate(
+            {
+                "experiment_id": "D3",
+                "run_id": "bad_tiled_e2e",
+                "backend": "ultralytics",
+                "model_name": "yolo26s.pt",
+                "ultralytics": {"nms_modes": ["nms_auto", "end2end_no_nms"]},
+                "tiling": {"enabled": True},
+            }
+        )
+
 
 def test_end2end_no_nms_truncation_accounting_and_tiling_guard(
     tmp_path: Path,
@@ -423,23 +495,45 @@ def test_end2end_no_nms_truncation_accounting_and_tiling_guard(
 
     assert m_auto.inference_params["max_det_comparable_to_1000"] is True
     assert m_auto.inference_params["max_det_cap_truncation_images"] == 0
+    assert m_auto.inference_params["effective_imgsz"] == 1280
+    assert m_auto.inference_params["tiling_cross_tile_fusion"] is None
+    assert m_auto.inference_params["is_strictly_nms_free"] is False
     assert m_e2e.inference_params["max_det_comparable_to_1000"] is False
     assert m_e2e.inference_params["max_det_cap_truncation_images"] == 1
     assert m_e2e.inference_params["pred_hit_max_det_cap_images"] == 1
+    assert m_e2e.inference_params["effective_imgsz"] == 1280
+    assert m_e2e.inference_params["tiling_cross_tile_fusion"] is None
+    assert m_e2e.inference_params["is_strictly_nms_free"] is True
     assert (
         "prediction cap (max_det=300) binds on 1 shelf image(s) with >300 GT items" in caplog.text
     )
 
-    tiling_cfg = cfg.model_copy(update={"tiling": cfg.tiling.model_copy(update={"enabled": True})})
-    with pytest.raises(NotImplementedError, match="CP2-2"):
-        run_training_pipeline(
-            tiling_cfg,
-            data_yaml=tmp_path / "unused.yaml",
-            output_dir=tmp_path / "runs_tile",
-            manifest_out=tmp_path / "out" / "tile.json",
-            backend=_DenseBackend(),
-            ground_truths=gts,
-        )
+    tiling_cfg = cfg.model_copy(
+        update={
+            "tiling": cfg.tiling.model_copy(update={"enabled": True}),
+            "ultralytics": cfg.ultralytics.model_copy(update={"nms_modes": ["nms_auto"]}),
+        }
+    )
+    tiling_manifests = run_training_pipeline(
+        tiling_cfg,
+        data_yaml=tmp_path / "unused.yaml",
+        output_dir=tmp_path / "runs_tile",
+        manifest_out=tmp_path / "out" / "tile.json",
+        backend=_DenseBackend(),
+        ground_truths=gts,
+    )
+    assert len(tiling_manifests) == 1
+    assert tiling_manifests[0].schema_version == "2.0.0"
+    assert tiling_manifests[0].inference_params["tiling_enabled"] is True
+    assert tiling_manifests[0].inference_params["tiling_input_mode"] == "static_photo"
+    assert tiling_manifests[0].inference_params["tiling_tile_size"] == [640, 640]
+    assert tiling_manifests[0].inference_params["tiling_merge_iou"] == pytest.approx(0.9)
+    assert tiling_manifests[0].inference_params["effective_imgsz"] == [640, 640]
+    assert tiling_manifests[0].inference_params["tiling_cross_tile_fusion"] == "greedy_nms@0.9"
+    assert tiling_manifests[0].inference_params["is_strictly_nms_free"] is False
+    assert (
+        tmp_path / "runs_tile" / cfg.run_id / "predictions_nms_auto" / "dense_350.txt"
+    ).is_file()
 
 
 def test_mlflow_failure_resilience_and_split_sha_override(
@@ -775,3 +869,526 @@ def test_relative_data_yaml_duplicate_stems_max_det_1500_and_ultralytics_guards(
     )
     assert len(preds) == 5
     assert [len(call) for call in predict_calls] == [2, 2, 1]
+
+
+class _FakeTensor:
+    def __init__(self, rows: list[Any]) -> None:
+        self._rows = rows
+
+    def cpu(self) -> _FakeTensor:
+        return self
+
+    def tolist(self) -> list[Any]:
+        return self._rows
+
+
+class _FakeBoxes:
+    def __init__(self, xyxy: list[list[float]], conf: list[float], cls: list[float]) -> None:
+        self.xyxy = _FakeTensor(xyxy)
+        self.conf = _FakeTensor(conf)
+        self.cls = _FakeTensor(cls)
+
+    def __len__(self) -> int:
+        return len(self.conf._rows)
+
+
+def test_ultralytics_tiled_predict_wiring_and_label_sha_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify mocked Ultralytics tiled prediction wiring, 6-field export, and label SHA checks."""
+    ds_root = tmp_path / "tiled_ds"
+    (ds_root / "images" / "val").mkdir(parents=True)
+    (ds_root / "labels" / "val").mkdir(parents=True)
+    # 1000x800 image -> 4 tiles of 640x640
+    Image.new("RGB", (1000, 800), color=(210, 210, 210)).save(
+        ds_root / "images" / "val" / "shelf_hi.jpg"
+    )
+    (ds_root / "labels" / "val" / "shelf_hi.txt").write_text(
+        "0 0.050000 0.062500 0.040000 0.050000\n", encoding="utf-8"
+    )
+    data_yaml = ds_root / "sku110k.yaml"
+    data_yaml.write_text(
+        f"path: {ds_root}\ntrain: images/val\nval: images/val\nnc: 1\nnames: ['product']\n",
+        encoding="utf-8",
+    )
+
+    observed_predict_kwargs: list[dict[str, object]] = []
+
+    class _TiledFakeYOLO:
+        def __init__(self, model_ref: str) -> None:
+            del model_ref
+
+        def train(self, **kwargs: object) -> None:
+            weights_dir = Path(str(kwargs["project"])) / str(kwargs["name"]) / "weights"
+            weights_dir.mkdir(parents=True, exist_ok=True)
+            (weights_dir / "best.pt").write_bytes(b"fake-pt")
+
+        def predict(
+            self,
+            source: list[np.ndarray],
+            stream: bool = False,
+            **kwargs: object,
+        ) -> list[object]:
+            assert stream is True
+            observed_predict_kwargs.append(dict(kwargs))
+            batch_idx = len(observed_predict_kwargs) - 1
+            out: list[object] = []
+            for idx, tile in enumerate(source):
+                assert tile.shape == (640, 640, 3)
+                if batch_idx == 0 and idx == 0:
+                    # Low-conf box at 0.002 (>= predict_conf_floor=0.001) + exact GT match
+                    out.append(
+                        SimpleNamespace(
+                            boxes=_FakeBoxes(
+                                xyxy=[[30.0, 30.0, 70.0, 70.0], [100.0, 100.0, 140.0, 140.0]],
+                                conf=[0.92, 0.002],
+                                cls=[0.0, 0.0],
+                            )
+                        )
+                    )
+                else:
+                    out.append(SimpleNamespace(boxes=None))
+            return out
+
+    monkeypatch.setitem(
+        sys.modules,
+        "ultralytics",
+        SimpleNamespace(YOLO=_TiledFakeYOLO, __version__="8.4.225"),
+    )
+
+    base_d3 = load_train_config(Path("configs/d3_yolo26s.yaml"))
+    tiled_cfg = base_d3.model_copy(
+        update={
+            "imgsz": 1280,
+            "batch": 2,
+            "ultralytics": base_d3.ultralytics.model_copy(update={"nms_modes": ["nms_auto"]}),
+            "tiling": base_d3.tiling.model_copy(update={"enabled": True}),
+            "mlflow": base_d3.mlflow.model_copy(update={"enabled": False}),
+        }
+    )
+
+    manifests = run_training_pipeline(
+        tiled_cfg,
+        data_yaml=data_yaml,
+        output_dir=tmp_path / "runs_tiled_ultralytics",
+        manifest_out=tmp_path / "out" / "d3_tiled.json",
+    )
+    assert len(manifests) == 1
+    assert observed_predict_kwargs
+    assert all(kw["imgsz"] == 640 for kw in observed_predict_kwargs)
+    assert all(kw["conf"] == pytest.approx(0.001) for kw in observed_predict_kwargs)
+
+    # 6-field YOLO prediction file preserves boxes down to predict_conf_floor=0.001
+    pred_txt = (
+        tmp_path / "runs_tiled_ultralytics" / "d3_yolo26s" / "predictions_nms_auto" / "shelf_hi.txt"
+    )
+    lines = [ln for ln in pred_txt.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(lines) == 2
+    assert all(len(ln.split()) == 6 for ln in lines)
+    assert manifests[0].headline_metrics.map50 == pytest.approx(1.0)
+    assert manifests[0].inference_params["tiling_enabled"] is True
+
+    # Tampered label_sha256 in splits.csv logs warning and falls back to content hash
+    bad_csv = tmp_path / "bad_label_sha_splits.csv"
+    bad_csv.write_text(
+        f"dataset,split,image_count,valid_box_count,label_sha256,split_sha256\n"
+        f"sku110k,val,1,1,{'0' * 64},{OTHER_SPLIT_SHA}\n",
+        encoding="utf-8",
+    )
+    gts, _ = load_dataset_split_from_yaml(data_yaml, "val")
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        resolved_sha = compute_split_manifest_sha256(
+            data_yaml, gts, split="val", splits_csv_path=bad_csv
+        )
+    assert resolved_sha != OTHER_SPLIT_SHA
+    assert "label_sha256=" in caplog.text
+
+
+def test_strict_splits_wiring_and_lenient_label_sha_error_fallback(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """strict_splits=True fails closed on mismatch; _resolve_split_shas warns on missing split dirs."""
+    from src.data.audit_sku110k import compute_labels_dir_sha256
+    from src.training.train_detector import validate_splits_manifest_entry
+
+    data_yaml = _create_synthetic_yolo_dataset(tmp_path / "dataset")
+    gts, _ = load_dataset_split_from_yaml(data_yaml, "val")
+    label_sha = compute_labels_dir_sha256(tmp_path / "dataset" / "labels" / "val")
+
+    valid_csv = tmp_path / "valid_splits.csv"
+    valid_csv.write_text(
+        "dataset,split,image_count,valid_box_count,clipped_box_count,label_sha256,split_sha256\n"
+        f"sku110k,val,1,1,0,{label_sha},{VALID_SPLIT_SHA}\n",
+        encoding="utf-8",
+    )
+    base_cfg = load_train_config(Path("configs/d2_yolo11s.yaml"))
+    cfg = base_cfg.model_copy(
+        update={"mlflow": base_cfg.mlflow.model_copy(update={"enabled": False})}
+    )
+    manifests = run_training_pipeline(
+        cfg,
+        data_yaml=data_yaml,
+        output_dir=tmp_path / "runs_strict_ok",
+        manifest_out=tmp_path / "out" / "strict_ok.json",
+        strict_splits=True,
+        splits_csv_path=valid_csv,
+        backend=_FakeDetectorBackend(),
+    )
+    assert len(manifests) == 1
+    assert manifests[0].split_manifest_sha256 == VALID_SPLIT_SHA
+
+    bad_count_csv = tmp_path / "bad_count_splits.csv"
+    bad_count_csv.write_text(
+        "dataset,split,image_count,valid_box_count,clipped_box_count,label_sha256,split_sha256\n"
+        f"sku110k,val,99,1,0,{label_sha},{VALID_SPLIT_SHA}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="image_count mismatch"):
+        run_training_pipeline(
+            cfg,
+            data_yaml=data_yaml,
+            output_dir=tmp_path / "runs_strict_fail",
+            manifest_out=tmp_path / "out" / "strict_fail.json",
+            strict_splits=True,
+            splits_csv_path=bad_count_csv,
+            backend=_FakeDetectorBackend(),
+        )
+
+    bad_int_csv = tmp_path / "bad_int_splits.csv"
+    bad_int_csv.write_text(
+        "dataset,split,image_count,valid_box_count,clipped_box_count,label_sha256,split_sha256\n"
+        f"sku110k,val,abc,1,0,{label_sha},{VALID_SPLIT_SHA}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="image_count") as exc_info:
+        validate_splits_manifest_entry(data_yaml, gts, split="val", splits_csv_path=bad_int_csv)
+    assert "val" in str(exc_info.value)
+    assert str(bad_int_csv) in str(exc_info.value)
+
+    # _resolve_split_shas stays lenient when data_yaml lacks the split key/dirs
+    incomplete_yaml = tmp_path / "incomplete.yaml"
+    incomplete_yaml.write_text("nc: 1\n", encoding="utf-8")
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        fallback_sha = compute_split_manifest_sha256(
+            incomplete_yaml, gts, split="val", splits_csv_path=valid_csv
+        )
+    assert fallback_sha != VALID_SPLIT_SHA
+    assert "falling back to content SHA-256" in caplog.text
+
+
+@pytest.mark.parametrize("tiling_enabled", [False, True])
+def test_ultralytics_predict_drops_degenerate_boxes_and_warns_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    tiling_enabled: bool,
+) -> None:
+    """Filter zero-height, zero-width, and NaN raw boxes in standard and tiled predict paths."""
+    img_a = tmp_path / "img_a.jpg"
+    img_b = tmp_path / "img_b.jpg"
+    Image.new("RGB", (640, 640), color=(180, 180, 180)).save(img_a)
+    Image.new("RGB", (640, 640), color=(180, 180, 180)).save(img_b)
+
+    raw_xyxy = [
+        [6.89, 0.0, 20.0, 0.0],  # zero-height border-clipped box
+        [10.0, 5.0, 10.0, 15.0],  # zero-width box
+        [float("nan"), 10.0, 30.0, 40.0],  # NaN coordinate box
+        [10.0, 10.0, 50.0, 60.0],  # valid box
+    ]
+    raw_conf = [0.0012, 0.0020, 0.0030, 0.88]
+    raw_cls = [0.0, 0.0, 0.0, 0.0]
+
+    class _DegenerateFakeYOLO:
+        def __init__(self, ckpt_path: str) -> None:
+            del ckpt_path
+            self._seen = 0
+
+        def predict(
+            self,
+            source: list[Any],
+            stream: bool = False,
+            **kwargs: object,
+        ) -> list[object]:
+            assert stream is True
+            del kwargs
+            out: list[object] = []
+            for _ in source:
+                if self._seen == 0:
+                    out.append(
+                        SimpleNamespace(boxes=_FakeBoxes(xyxy=raw_xyxy, conf=raw_conf, cls=raw_cls))
+                    )
+                else:
+                    out.append(
+                        SimpleNamespace(
+                            boxes=_FakeBoxes(
+                                xyxy=[[6.89, 0.0, 20.0, 0.0]],
+                                conf=[0.0015],
+                                cls=[0.0],
+                            )
+                        )
+                    )
+                self._seen += 1
+            return out
+
+    monkeypatch.setitem(
+        sys.modules,
+        "ultralytics",
+        SimpleNamespace(YOLO=_DegenerateFakeYOLO, __version__="8.4.236"),
+    )
+
+    base_d3 = load_train_config(Path("configs/d3_yolo26s.yaml"))
+    cfg = base_d3.model_copy(
+        update={
+            "tiling": base_d3.tiling.model_copy(update={"enabled": tiling_enabled}),
+            "mlflow": base_d3.mlflow.model_copy(update={"enabled": False}),
+        }
+    )
+    ckpt = tmp_path / "best.pt"
+    ckpt.write_bytes(b"fake-pt")
+    artifacts = TrainArtifacts(checkpoint_path=ckpt, output_dir=tmp_path)
+
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="src.training.train_detector"):
+        predictions = UltralyticsBackend().predict(
+            cfg,
+            artifacts,
+            {"img_a": img_a, "img_b": img_b},
+            nms_mode="nms_auto",
+        )
+
+    assert len(predictions) == 2
+    assert predictions[0].image_id == "img_a"
+    assert predictions[0].boxes == [
+        PredictedBox(x1=10.0, y1=10.0, x2=50.0, y2=60.0, score=0.88, class_id=0)
+    ]
+    assert predictions[1].image_id == "img_b"
+    assert predictions[1].boxes == []
+
+    warnings = [rec for rec in caplog.records if rec.levelname == "WARNING"]
+    assert len(warnings) == 1
+    msg = warnings[0].getMessage().lower()
+    assert "dropped 4 degenerate" in msg
+
+
+def test_push_hf_rejects_unknown_git_sha_and_tiled_export_skips_6dec_zero_boxes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """push_hf=True fails closed on git_sha='unknown'; sub-5e-7 boxes are omitted from YOLO txt without dropping in-memory eval."""
+    from src.inference.tiling import export_yolo_predictions_dir
+
+    # 1. export_yolo_predictions_dir skips sub-5e-7 normalized boxes that would round to 0.000000
+    preds_dir = tmp_path / "preds"
+    export_yolo_predictions_dir(
+        [
+            ImagePrediction(
+                image_id="tiny",
+                boxes=[
+                    PredictedBox(x1=10.0, y1=10.0, x2=10.0001, y2=20.0, score=0.9, class_id=0),
+                    PredictedBox(x1=20.0, y1=20.0, x2=60.0, y2=60.0, score=0.85, class_id=0),
+                ],
+            )
+        ],
+        {"tiny": (1000, 1000)},
+        preds_dir,
+    )
+    txt_lines = [
+        ln for ln in (preds_dir / "tiny.txt").read_text(encoding="utf-8").splitlines() if ln.strip()
+    ]
+    assert len(txt_lines) == 1
+    assert txt_lines[0].startswith("0 0.040000 0.040000 0.040000 0.040000")
+
+    # 2. run_training_pipeline refuses push_hf=True when repo_dir resolves git_sha='unknown'
+    non_git_dir = tmp_path / "no_git"
+    non_git_dir.mkdir()
+    data_yaml = _create_synthetic_yolo_dataset(tmp_path / "dataset")
+    base_cfg = load_train_config(Path("configs/d2_yolo11s.yaml"))
+    cfg = base_cfg.model_copy(
+        update={"mlflow": base_cfg.mlflow.model_copy(update={"enabled": False})}
+    )
+
+    push_calls: list[str] = []
+    monkeypatch.setattr(
+        "src.training.train_detector.push_artifact",
+        lambda *args, **kwargs: push_calls.append("called") or "",
+    )
+    with pytest.raises(RuntimeError, match="git_sha='unknown'"):
+        run_training_pipeline(
+            cfg,
+            data_yaml=data_yaml,
+            output_dir=tmp_path / "runs",
+            manifest_out=tmp_path / "out" / "d2.json",
+            push_hf=True,
+            repo_dir=non_git_dir,
+            backend=_FakeDetectorBackend(),
+        )
+    assert push_calls == []
+
+
+def test_tiled_predict_rejects_non_benchmark_dataset_before_loading_images(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """UltralyticsBackend.predict rejects tiled non-benchmark dataset_name before loading images."""
+
+    def _forbid_image_load(*args: object, **kwargs: object) -> object:
+        raise AssertionError("load_static_image_bgr must not be called for non-benchmark datasets")
+
+    monkeypatch.setattr("src.training.train_detector.load_static_image_bgr", _forbid_image_load)
+
+    base_d2 = load_train_config(Path("configs/d2_yolo11s.yaml"))
+    non_benchmark_cfg = base_d2.model_copy(
+        update={
+            "dataset_name": "indian_store",
+            "tiling": base_d2.tiling.model_copy(update={"enabled": True}),
+        }
+    )
+    ckpt = tmp_path / "best.pt"
+    ckpt.write_bytes(b"fake-pt")
+
+    with pytest.raises(ValueError, match="FacePrivacyFilter"):
+        UltralyticsBackend().predict(
+            non_benchmark_cfg,
+            TrainArtifacts(checkpoint_path=ckpt, output_dir=tmp_path),
+            {"private_shelf": tmp_path / "private_shelf.jpg"},
+            nms_mode="nms_auto",
+        )
+
+
+def test_hoisted_git_sha_guard_stage_banners_and_eval_progress(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify git_sha guard fails before train(), and [STAGE 1/5]..[STAGE 5/5] + [EVAL ...] emit."""
+    from src.training.train_detector import preflight_training
+
+    data_yaml = _create_synthetic_yolo_dataset(tmp_path / "dataset")
+    base_cfg = load_train_config(Path("configs/d2_yolo11s.yaml"))
+    cfg = base_cfg.model_copy(
+        update={"mlflow": base_cfg.mlflow.model_copy(update={"enabled": False})}
+    )
+
+    # 1. Hoisted git_sha guard raises before active_backend.train is ever invoked
+    non_git_dir = tmp_path / "no_git"
+    non_git_dir.mkdir()
+    train_called = False
+
+    class _SpyBackend(_FakeDetectorBackend):
+        def train(
+            self,
+            config: DetectorTrainConfig,
+            data_yaml: Path,
+            output_dir: Path,
+        ) -> TrainArtifacts:
+            nonlocal train_called
+            train_called = True
+            return super().train(config, data_yaml, output_dir)
+
+    with pytest.raises(RuntimeError, match="git_sha='unknown'"):
+        run_training_pipeline(
+            cfg,
+            data_yaml=data_yaml,
+            output_dir=tmp_path / "runs_fail_sha",
+            manifest_out=tmp_path / "out" / "fail_sha.json",
+            push_hf=True,
+            repo_dir=non_git_dir,
+            backend=_SpyBackend(),
+        )
+    assert train_called is False
+
+    # 2. Preflight rejects missing/empty val dirs and unavailable CUDA when torch is loaded
+    empty_ds = tmp_path / "empty_ds"
+    (empty_ds / "images" / "val").mkdir(parents=True)
+    (empty_ds / "labels" / "val").mkdir(parents=True)
+    empty_yaml = empty_ds / "sku110k.yaml"
+    empty_yaml.write_text(f"path: {empty_ds}\nval: images/val\nnc: 1\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="empty"):
+        preflight_training(cfg, data_yaml=empty_yaml)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "torch",
+        SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False)),
+    )
+    with pytest.raises(RuntimeError, match="torch.cuda.is_available"):
+        preflight_training(cfg, data_yaml=data_yaml)
+    monkeypatch.delitem(sys.modules, "torch", raising=False)
+
+    # 3. Full pipeline emits [STAGE 1/5]..[STAGE 5/5] and UltralyticsBackend.predict emits [EVAL ...]
+    class _ProgressFakeYOLO:
+        def __init__(self, model_ref: str) -> None:
+            del model_ref
+
+        def train(self, **kwargs: object) -> None:
+            weights_dir = Path(str(kwargs["project"])) / str(kwargs["name"]) / "weights"
+            weights_dir.mkdir(parents=True, exist_ok=True)
+            (weights_dir / "best.pt").write_bytes(b"fake-pt")
+
+        def predict(
+            self,
+            source: list[Any],
+            stream: bool = False,
+            **kwargs: object,
+        ) -> list[object]:
+            assert stream is True
+            del kwargs
+            return [SimpleNamespace(boxes=None) for _ in source]
+
+    monkeypatch.setitem(
+        sys.modules,
+        "ultralytics",
+        SimpleNamespace(YOLO=_ProgressFakeYOLO, __version__="8.4.225"),
+    )
+
+    capsys.readouterr()
+    manifests = run_training_pipeline(
+        cfg,
+        data_yaml=data_yaml,
+        output_dir=tmp_path / "runs_ok",
+        manifest_out=tmp_path / "out" / "d2_ok.json",
+        push_hf=False,
+    )
+    assert len(manifests) == 1
+    out = capsys.readouterr().out
+    assert "[PREFLIGHT] run_id=" in out
+    for stage_idx in range(1, 6):
+        assert f"[STAGE {stage_idx}/5]" in out
+    assert "[EVAL nms_auto] 1/1 images (100.0%) | elapsed=" in out
+    assert " | eta=0.0s" in out
+
+    # Also verify tiled predict loop emits [EVAL ...]
+    tiled_cfg = cfg.model_copy(update={"tiling": cfg.tiling.model_copy(update={"enabled": True})})
+    ckpt = tmp_path / "runs_ok" / cfg.run_id / "weights" / "best.pt"
+    val_img = tmp_path / "dataset" / "images" / "val" / "shelf_001.jpg"
+    capsys.readouterr()
+    tiled_preds = UltralyticsBackend().predict(
+        tiled_cfg,
+        TrainArtifacts(checkpoint_path=ckpt, output_dir=tmp_path / "runs_ok" / cfg.run_id),
+        {"shelf_001": val_img},
+        nms_mode="nms_auto",
+    )
+    assert len(tiled_preds) == 1
+    tiled_out = capsys.readouterr().out
+    assert "[EVAL nms_auto] 1/1 images (100.0%) | elapsed=" in tiled_out
+
+    # Verify throttling: 30 images in chunks of 5 emits at 25/30 and 30/30 only
+    batch5_cfg = cfg.model_copy(update={"batch": 5})
+    many_imgs = {f"img_{idx:02d}": val_img for idx in range(30)}
+    capsys.readouterr()
+    batch5_preds = UltralyticsBackend().predict(
+        batch5_cfg,
+        TrainArtifacts(checkpoint_path=ckpt, output_dir=tmp_path / "runs_ok" / cfg.run_id),
+        many_imgs,
+        nms_mode="nms_auto",
+    )
+    assert len(batch5_preds) == 30
+    eval_lines = [ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("[EVAL ")]
+    assert len(eval_lines) == 2
+    assert "[EVAL nms_auto] 25/30 images (83.3%)" in eval_lines[0]
+    assert "[EVAL nms_auto] 30/30 images (100.0%)" in eval_lines[1]
