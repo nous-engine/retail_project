@@ -27,7 +27,7 @@ Team 29 follows [ADR-0004](../../docs/decisions/0004-hybrid-kaggle-to-python-and
 | `D3` (`smoke`) | `YOLO26s` dual-head smoke (`>300` GT val) | [`configs/d3_yolo26s.yaml`](../../configs/d3_yolo26s.yaml) | Pending | Pending | Pending | Pending | Pending |
 | `D3` (`640`) | `YOLO26s` (`imgsz=640`, `nms_auto` + `end2end_no_nms`) | [`configs/d3_yolo26s.yaml`](../../configs/d3_yolo26s.yaml) | Pending | Pending | Pending | Pending | Pending |
 | `D3` (`1280`) | `YOLO26s` (`imgsz=1280`, `nms_auto` + `end2end_no_nms`) | [`configs/d3_yolo26s.yaml`](../../configs/d3_yolo26s.yaml) | Pending | Pending | Pending | Pending | Pending |
-| `D3` (`tiled`) | `YOLO26s` (`640x640` static tiling, `nms_auto` + `end2end_no_nms`) | [`configs/d3_yolo26s.yaml`](../../configs/d3_yolo26s.yaml) | Pending | Pending | Pending | Pending | Pending |
+| `D3` (`tiled`) | `YOLO26s` (`640x640` static tiling, `nms_auto` only) | [`configs/d3_yolo26s.yaml`](../../configs/d3_yolo26s.yaml) | Pending | Pending | Pending | Pending | Pending |
 | `D4` (`640`) | `D-FINE-S` (`imgsz=640`) | [`configs/d4_dfine_s.yaml`](../../configs/d4_dfine_s.yaml) | Pending | Pending | Pending | Pending | Pending |
 | `R2` | `ResNet-50` (RPC `0..199`) | `configs/recognizer.yaml` | Pending | Pending | Pending | Pending | Pending |
 | `R3` | `CLIP ViT-B/32` | `configs/recognizer.yaml` | Pending | Pending | Pending | Pending | Pending |

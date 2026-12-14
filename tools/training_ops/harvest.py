@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_EVALS_DIR = Path("evals/manifests")
 DEFAULT_README_PATH = Path("notebooks/kaggle/README.md")
+_CODE_VARIANT_RE = re.compile(r"^`?([A-Za-z0-9_-]+)`?\s*\(\s*`?([A-Za-z0-9_-]+)`?\s*\)$")
 
 
 @dataclass(frozen=True)
@@ -71,6 +73,9 @@ def update_kaggle_readme(
 ) -> tuple[str, list[str]]:
     """Update matching experiment rows in notebooks/kaggle/README.md idempotently."""
     specs_by_id = {exp.exp_id: exp for exp in matrix.experiments}
+    specs_by_code_variant = {
+        (exp.experiment_code.lower(), exp.variant.lower()): exp for exp in matrix.experiments
+    }
     by_code: dict[str, list[tuple[ExperimentSpec, RunState]]] = {}
     for exp in matrix.experiments:
         state = runs_by_id.get(exp.exp_id)
@@ -99,15 +104,22 @@ def update_kaggle_readme(
             out_lines.append(line)
             continue
 
-        raw_key = cells[1].strip().strip("`")
+        raw_cell = cells[1].strip()
+        raw_key = raw_cell.strip("`")
         if raw_key in {"Exp ID", ":---"}:
             out_lines.append(line)
             continue
 
         chosen: tuple[ExperimentSpec, RunState] | None = None
-        if raw_key in specs_by_id:
-            candidate_spec = specs_by_id[raw_key]
-            candidate_state = runs_by_id.get(raw_key)
+        candidate_spec = specs_by_id.get(raw_key)
+        if candidate_spec is None:
+            cv_match = _CODE_VARIANT_RE.fullmatch(raw_cell)
+            if cv_match is not None:
+                candidate_spec = specs_by_code_variant.get(
+                    (cv_match.group(1).lower(), cv_match.group(2).lower())
+                )
+        if candidate_spec is not None:
+            candidate_state = runs_by_id.get(candidate_spec.exp_id)
             if (
                 not candidate_spec.is_smoke
                 and candidate_state

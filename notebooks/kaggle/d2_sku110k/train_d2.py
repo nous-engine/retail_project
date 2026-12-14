@@ -76,6 +76,7 @@ def _build_resolved_config_dict(cfg_path: Path, args: argparse.Namespace) -> dic
     raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError(f"Expected YAML mapping in {cfg_path}")
+    raw.setdefault("run_id", f"d2_{Path(cfg_path).stem}")
     if args.imgsz is not None:
         imgsz = int(args.imgsz)
         if imgsz != int(raw.get("imgsz", 1280)):
@@ -96,8 +97,9 @@ def _render_plots(manifest_path: Path, run_id: str) -> None:
 
     m = EvalManifest.model_validate_json(manifest_path.read_text(encoding="utf-8"))
     OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
-    plot_goldman_tradeoff(m.goldman_sweep, f"D2 ({run_id})", OUTPUTS_DIR / f"{run_id}_goldman.png")
-    plot_count_residuals(m.per_image_counts, f"D2 ({run_id})", OUTPUTS_DIR / f"{run_id}_res.png")
+    g_out, r_out = OUTPUTS_DIR / f"{run_id}_goldman.png", OUTPUTS_DIR / f"{run_id}_res.png"
+    plot_goldman_tradeoff(m.goldman_sweep, title=f"D2 ({run_id})", output_path=g_out)
+    plot_count_residuals(m.per_image_counts, title=f"D2 ({run_id})", output_path=r_out)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -124,7 +126,7 @@ def main(argv: list[str] | None = None) -> int:
         subprocess.run([sys.executable, "-m", "pip", "install", "-q", *_DEPS.split()], check=True)
 
     from src.training.config import DetectorTrainConfig
-    from src.training.train_detector import build_execution_plan, run_training_pipeline
+    from src.training.train_detector import build_execution_plan, get_git_sha, run_training_pipeline
 
     cfg_path = args.config if args.config is not None else repo_root / "configs/d2_yolo11s.yaml"
     config = DetectorTrainConfig.model_validate(_build_resolved_config_dict(cfg_path, args))
@@ -136,19 +138,19 @@ def main(argv: list[str] | None = None) -> int:
         "strict_splits": bool(args.strict_splits),
     }
     if args.dry_run:
-        print(
-            json.dumps(build_execution_plan(config, data_yaml=args.data_yaml, **common), indent=2)
-        )
+        plan = build_execution_plan(config, data_yaml=args.data_yaml, **common)
+        print(json.dumps(plan, indent=2))
         return 0
-
-    hf_token = _resolve_hf_token() if args.push_hf else os.environ.get("HF_TOKEN", "").strip()
-    if hf_token:
-        os.environ["HF_TOKEN"] = hf_token
+    if args.push_hf:
+        if get_git_sha(repo_dir=repo_root) == "unknown":
+            raise RuntimeError(f"git_sha='unknown' for {repo_root}; cannot push to HF Hub.")
+        os.environ["HF_TOKEN"] = _resolve_hf_token()
     ds_root = Path(os.environ.get("SKU110K_DIR", "/kaggle/input/sku110k"))
     data_yaml = args.data_yaml or _write_sku110k_yaml(WORKING_DIR / "sku110k.yaml", ds_root)
     base = args.data_yaml.parent if args.data_yaml is not None else ds_root
     splits_csv = base / "splits.csv" if (base / "splits.csv").is_file() else None
-    run_training_pipeline(config, data_yaml=data_yaml, splits_csv_path=splits_csv, **common)
+    kw = {"data_yaml": data_yaml, "splits_csv_path": splits_csv, "repo_dir": repo_root, **common}
+    run_training_pipeline(config, **kw)
     _render_plots(manifest_path, config.run_id)
     logger.info("D2 training and evaluation complete -> %s", manifest_path)
     return 0

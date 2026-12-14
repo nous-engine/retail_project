@@ -213,6 +213,15 @@ class DetectorTrainConfig(BaseModel):
                 f"tiling.enabled=True is only supported for backend='ultralytics' "
                 f"(got backend={self.backend!r})"
             )
+        if (
+            self.tiling.enabled
+            and self.backend == "ultralytics"
+            and "end2end_no_nms" in self.ultralytics.nms_modes
+        ):
+            raise ValueError(
+                "tiling.enabled=True cannot be combined with ultralytics.nms_modes='end2end_no_nms' "
+                "because cross-tile greedy NMS contradicts end2end_no_nms."
+            )
         if self.backend == "dfine":
             if self.eval_sweep.headline_iou is not None:
                 raise ValueError(

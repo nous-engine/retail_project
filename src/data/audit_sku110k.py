@@ -40,6 +40,9 @@ SKU110K_CANONICAL_CLASS_NAME = "product"
 ALLOWED_SOURCE_CLASSES: frozenset[str] = frozenset({"object", "product"})
 OFFICIAL_SPLITS: tuple[str, ...] = ("train", "val", "test")
 MAX_ROUNDTRIP_ERROR_PX = 1.0
+_IMAGE_SUFFIXES: frozenset[str] = frozenset(
+    {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -340,6 +343,38 @@ def _render_qa_overlay(
     cv2.imwrite(str(out_path), canvas)
 
 
+def _safe_rmtree(
+    target: Path,
+    *,
+    source_roots: Sequence[Path],
+    protected_exact: Sequence[Path] = (),
+) -> None:
+    """Safely remove target directory after verifying it never overlaps protected/source dirs."""
+    resolved_target = target.resolve()
+    if resolved_target == Path("/"):
+        raise ValueError(f"Refusing to delete filesystem root: {target}")
+    for protected in protected_exact:
+        resolved_protected = protected.resolve()
+        if resolved_target == resolved_protected:
+            raise ValueError(
+                f"Refusing to delete protected directory {resolved_target} "
+                f"(matches {resolved_protected})."
+            )
+    for source in source_roots:
+        resolved_source = source.resolve()
+        if (
+            resolved_target == resolved_source
+            or resolved_target.is_relative_to(resolved_source)
+            or resolved_source.is_relative_to(resolved_target)
+        ):
+            raise ValueError(
+                f"Refusing to delete {resolved_target}: overlaps protected source directory "
+                f"{resolved_source}."
+            )
+    if target.exists():
+        shutil.rmtree(target)
+
+
 def _link_or_copy(src: Path, dst: Path, use_symlink: bool) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     if dst.exists() or dst.is_symlink():
@@ -382,6 +417,13 @@ def audit_and_convert_sku110k(
     hardlink_export: bool = True,
 ) -> D1AuditResult:
     """Execute full Experiment D1 audit, conversion, hashing, and QA rendering."""
+    resolved_raw = raw_dir.resolve()
+    resolved_processed = processed_dir.resolve()
+    if resolved_processed == resolved_raw or resolved_processed.is_relative_to(resolved_raw):
+        raise ValueError(
+            f"processed_dir ({resolved_processed}) must not resolve equal to or inside "
+            f"raw_dir ({resolved_raw})."
+        )
     images_root = raw_dir / "images"
     ann_root = raw_dir / "annotations"
 
@@ -408,10 +450,8 @@ def audit_and_convert_sku110k(
 
         out_img_dir = processed_dir / "images" / split
         out_lbl_dir = processed_dir / "labels" / split
-        if out_img_dir.exists():
-            shutil.rmtree(out_img_dir)
-        if out_lbl_dir.exists():
-            shutil.rmtree(out_lbl_dir)
+        _safe_rmtree(out_img_dir, source_roots=(raw_dir,), protected_exact=(processed_dir,))
+        _safe_rmtree(out_lbl_dir, source_roots=(raw_dir,), protected_exact=(processed_dir,))
         out_img_dir.mkdir(parents=True, exist_ok=True)
         out_lbl_dir.mkdir(parents=True, exist_ok=True)
 
@@ -744,15 +784,21 @@ def export_yolo_dataset(
 
         dst_img_dir = export_dir / "images" / split
         dst_lbl_dir = export_dir / "labels" / split
-        if dst_img_dir.exists():
-            shutil.rmtree(dst_img_dir)
-        if dst_lbl_dir.exists():
-            shutil.rmtree(dst_lbl_dir)
+        _safe_rmtree(
+            dst_img_dir,
+            source_roots=(processed_dir, src_img_dir, src_lbl_dir),
+            protected_exact=(export_dir,),
+        )
+        _safe_rmtree(
+            dst_lbl_dir,
+            source_roots=(processed_dir, src_img_dir, src_lbl_dir),
+            protected_exact=(export_dir,),
+        )
         dst_img_dir.mkdir(parents=True, exist_ok=True)
         dst_lbl_dir.mkdir(parents=True, exist_ok=True)
 
         for img_path in sorted(src_img_dir.iterdir()):
-            if not img_path.is_file():
+            if not img_path.is_file() or img_path.suffix.lower() not in _IMAGE_SUFFIXES:
                 continue
             _hardlink_or_copy(
                 img_path, dst_img_dir / img_path.name, prefer_hardlink=hardlink_images
@@ -866,6 +912,8 @@ def verify_yolo_export(
                 coords = [float(v) for v in parts[1:]]
                 if not all(0.0 <= v <= 1.0 for v in coords):
                     raise ValueError(f"Out-of-range YOLO coords in {lbl_path}: {ln!r}")
+                if coords[2] <= 0.0 or coords[3] <= 0.0:
+                    raise ValueError(f"Non-positive YOLO width/height in {lbl_path}: {ln!r}")
             total_boxes += len(lines)
             file_hashes.append(
                 (

@@ -4290,7 +4290,7 @@ requires-dist = [
     { name = "sqlglot", marker = "extra == 'app'", specifier = ">=25.24.0" },
     { name = "streamlit", marker = "extra == 'app'", specifier = ">=1.40.0" },
     { name = "supervision", marker = "extra == 'cv'", specifier = ">=0.25.0" },
-    { name = "ultralytics", marker = "extra == 'cv'", specifier = ">=8.4.8" },
+    { name = "ultralytics", marker = "extra == 'cv'", specifier = ">=8.4.225" },
     { name = "uvicorn", extras = ["standard"], marker = "extra == 'app'", specifier = ">=0.32.0" },
 ]
 provides-extras = ["hf", "db", "cv", "app"]

@@ -7,6 +7,7 @@ import csv
 import hashlib
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -34,7 +35,6 @@ from src.evaluation.detection_eval import (
     SweepResult,
     evaluate_detections,
     load_yolo_labels_dir,
-    load_yolo_predictions_dir,
     run_goldman_sweep,
     write_eval_manifest,
 )
@@ -62,6 +62,11 @@ _DFINE_NOT_IMPLEMENTED_MSG = (
     "DFineBackend real training/inference and 6-field YOLO exporter are scheduled for "
     "CP2-2 (#18); configs/d4_dfine_s.yaml and --dry-run remain supported."
 )
+
+
+def _is_valid_xyxy_box(x1: float, y1: float, x2: float, y2: float) -> bool:
+    """Return True when pixel xyxy coordinates are finite and have positive width and height."""
+    return all(math.isfinite(coord) for coord in (x1, y1, x2, y2)) and x2 > x1 and y2 > y1
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,10 +132,11 @@ def seed_everything(seed: int) -> None:
 
 def get_git_sha(repo_dir: Path | None = None) -> str:
     """Return current git HEAD SHA or 'unknown' when git metadata is unavailable."""
+    resolved_repo = repo_dir if repo_dir is not None else Path(__file__).resolve().parents[2]
     try:
         res = subprocess.run(
             ["git", "rev-parse", "HEAD"],
-            cwd=repo_dir,
+            cwd=resolved_repo,
             check=True,
             capture_output=True,
             text=True,
@@ -573,25 +579,60 @@ class UltralyticsBackend:
         return TrainArtifacts(checkpoint_path=best_pt, output_dir=run_dir, extra_paths=extra)
 
     @staticmethod
-    def _extract_result_tile_detections(result: Any) -> list[TileDetection]:
+    def _extract_valid_boxes(
+        result: Any,
+    ) -> tuple[list[tuple[float, float, float, float, float, int]], int]:
+        """Extract finite, positive-area raw detections and count degenerate ones."""
         boxes_obj = getattr(result, "boxes", None)
-        dets: list[TileDetection] = []
+        valid: list[tuple[float, float, float, float, float, int]] = []
+        dropped = 0
         if boxes_obj is not None and len(boxes_obj) > 0:
             xyxy_list = boxes_obj.xyxy.cpu().tolist()
             conf_list = boxes_obj.conf.cpu().tolist()
             cls_list = boxes_obj.cls.cpu().tolist()
             for coords, score, cls_raw in zip(xyxy_list, conf_list, cls_list, strict=True):
-                dets.append(
-                    TileDetection(
-                        x1=float(coords[0]),
-                        y1=float(coords[1]),
-                        x2=float(coords[2]),
-                        y2=float(coords[3]),
-                        score=float(score),
-                        class_id=int(cls_raw),
-                    )
+                x1 = float(coords[0])
+                y1 = float(coords[1])
+                x2 = float(coords[2])
+                y2 = float(coords[3])
+                if not _is_valid_xyxy_box(x1, y1, x2, y2):
+                    dropped += 1
+                    continue
+                valid.append((x1, y1, x2, y2, float(score), int(cls_raw)))
+        return valid, dropped
+
+    @classmethod
+    def _extract_result_tile_detections(cls, result: Any) -> tuple[list[TileDetection], int]:
+        valid_rows, dropped = cls._extract_valid_boxes(result)
+        return (
+            [
+                TileDetection(
+                    x1=x1,
+                    y1=y1,
+                    x2=x2,
+                    y2=y2,
+                    score=score,
+                    class_id=class_id,
                 )
-        return dets
+                for x1, y1, x2, y2, score, class_id in valid_rows
+            ],
+            dropped,
+        )
+
+    @staticmethod
+    def _warn_dropped_degenerate_boxes(
+        dropped_count: int,
+        image_count: int,
+        nms_mode: NmsMode,
+    ) -> None:
+        if dropped_count > 0:
+            logger.warning(
+                "Dropped %d degenerate raw Ultralytics box prediction(s) "
+                "(non-finite or non-positive width/height) across %d image(s) [nms_mode=%s].",
+                dropped_count,
+                image_count,
+                nms_mode,
+            )
 
     def predict(
         self,
@@ -613,6 +654,7 @@ class UltralyticsBackend:
         model: UltralyticsYOLO = YOLO(str(artifacts.checkpoint_path))
         ordered_ids = sorted(image_paths)
         chunk_size = max(1, min(config.batch, 16))
+        dropped_degenerate_boxes = 0
 
         if config.tiling.enabled:
             tile_w, tile_h = config.tiling.tile_size
@@ -633,17 +675,25 @@ class UltralyticsBackend:
             def _predict_tile_batch(
                 crops: Sequence[np.ndarray],
             ) -> list[list[TileDetection]]:
+                nonlocal dropped_degenerate_boxes
                 results = list(model.predict(source=list(crops), stream=True, **predict_kwargs))
                 if len(results) != len(crops):
                     raise RuntimeError(
                         f"Ultralytics tiled predict returned {len(results)} result(s) "
                         f"for {len(crops)} tile(s)"
                     )
-                return [self._extract_result_tile_detections(res) for res in results]
+                batch_dets: list[list[TileDetection]] = []
+                for res in results:
+                    tile_dets, dropped = self._extract_result_tile_detections(res)
+                    dropped_degenerate_boxes += dropped
+                    batch_dets.append(tile_dets)
+                return batch_dets
 
             tiled_predictions: list[ImagePrediction] = []
             for image_id in ordered_ids:
-                image_bgr = load_static_image_bgr(image_paths[image_id])
+                image_bgr = load_static_image_bgr(
+                    image_paths[image_id], source_policy="public_benchmark_exempt"
+                )
                 merged = slicer.predict(
                     image_bgr,
                     tile_batch_predictor=_predict_tile_batch,
@@ -656,6 +706,9 @@ class UltralyticsBackend:
                         boxes=detections_to_predicted_boxes(merged),
                     )
                 )
+            self._warn_dropped_degenerate_boxes(
+                dropped_degenerate_boxes, len(ordered_ids), nms_mode
+            )
             return tiled_predictions
 
         predict_kwargs = self.build_predict_kwargs(config, nms_mode=nms_mode)
@@ -670,24 +723,21 @@ class UltralyticsBackend:
                     f"for {len(chunk_ids)} input image(s)"
                 )
             for image_id, result in zip(chunk_ids, chunk_results, strict=True):
-                boxes_obj = getattr(result, "boxes", None)
-                pred_boxes: list[PredictedBox] = []
-                if boxes_obj is not None and len(boxes_obj) > 0:
-                    xyxy_list = boxes_obj.xyxy.cpu().tolist()
-                    conf_list = boxes_obj.conf.cpu().tolist()
-                    cls_list = boxes_obj.cls.cpu().tolist()
-                    for coords, score, cls_raw in zip(xyxy_list, conf_list, cls_list, strict=True):
-                        pred_boxes.append(
-                            PredictedBox(
-                                x1=float(coords[0]),
-                                y1=float(coords[1]),
-                                x2=float(coords[2]),
-                                y2=float(coords[3]),
-                                score=float(score),
-                                class_id=int(cls_raw),
-                            )
-                        )
+                valid_rows, dropped = self._extract_valid_boxes(result)
+                dropped_degenerate_boxes += dropped
+                pred_boxes = [
+                    PredictedBox(
+                        x1=x1,
+                        y1=y1,
+                        x2=x2,
+                        y2=y2,
+                        score=score,
+                        class_id=class_id,
+                    )
+                    for x1, y1, x2, y2, score, class_id in valid_rows
+                ]
                 predictions.append(ImagePrediction(image_id=image_id, boxes=pred_boxes))
+        self._warn_dropped_degenerate_boxes(dropped_degenerate_boxes, len(ordered_ids), nms_mode)
         return predictions
 
 
@@ -908,6 +958,7 @@ def run_training_pipeline(
     require_mlflow: bool = False,
     strict_splits: bool = False,
     splits_csv_path: Path | None = None,
+    repo_dir: Path | None = None,
     backend: DetectorBackend | None = None,
     ground_truths: Sequence[GroundTruthImage] | None = None,
 ) -> list[EvalManifest]:
@@ -941,7 +992,7 @@ def run_training_pipeline(
             dataset_name=config.dataset_name,
             splits_csv_path=splits_csv_path,
         )
-    git_sha = get_git_sha()
+    git_sha = get_git_sha(repo_dir=repo_dir)
     artifacts = active_backend.train(config, data_yaml, output_dir)
 
     resolved_modes = _resolve_eval_modes_and_sweeps(config)
@@ -974,7 +1025,6 @@ def run_training_pipeline(
                 preds_dir,
                 conf_floor=conf_floor,
             )
-            predictions = load_yolo_predictions_dir(preds_dir, image_sizes)
 
         effective_max_det = resolved.max_det
         truncated_gt_images = sum(1 for gt in loaded_gts if len(gt.boxes) > effective_max_det)
@@ -1013,6 +1063,12 @@ def run_training_pipeline(
                 headline_metrics,
                 count_records,
             )
+        )
+
+    if push_hf and git_sha == "unknown":
+        raise RuntimeError(
+            "Refusing to push artifacts to HF Hub with git_sha='unknown'; "
+            "pass a valid git repository via repo_dir."
         )
 
     hf_weight_ref: str | None = None

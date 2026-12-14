@@ -427,6 +427,19 @@ def test_negative_config_validation() -> None:
             }
         )
 
+    # Reject tiling.enabled=True combined with end2end_no_nms
+    with pytest.raises(ValidationError, match="cross-tile greedy NMS contradicts end2end_no_nms"):
+        DetectorTrainConfig.model_validate(
+            {
+                "experiment_id": "D3",
+                "run_id": "bad_tiled_e2e",
+                "backend": "ultralytics",
+                "model_name": "yolo26s.pt",
+                "ultralytics": {"nms_modes": ["nms_auto", "end2end_no_nms"]},
+                "tiling": {"enabled": True},
+            }
+        )
+
 
 def test_end2end_no_nms_truncation_accounting_and_tiling_guard(
     tmp_path: Path,
@@ -858,6 +871,27 @@ def test_relative_data_yaml_duplicate_stems_max_det_1500_and_ultralytics_guards(
     assert [len(call) for call in predict_calls] == [2, 2, 1]
 
 
+class _FakeTensor:
+    def __init__(self, rows: list[Any]) -> None:
+        self._rows = rows
+
+    def cpu(self) -> _FakeTensor:
+        return self
+
+    def tolist(self) -> list[Any]:
+        return self._rows
+
+
+class _FakeBoxes:
+    def __init__(self, xyxy: list[list[float]], conf: list[float], cls: list[float]) -> None:
+        self.xyxy = _FakeTensor(xyxy)
+        self.conf = _FakeTensor(conf)
+        self.cls = _FakeTensor(cls)
+
+    def __len__(self) -> int:
+        return len(self.conf._rows)
+
+
 def test_ultralytics_tiled_predict_wiring_and_label_sha_fallback(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -879,25 +913,6 @@ def test_ultralytics_tiled_predict_wiring_and_label_sha_fallback(
         f"path: {ds_root}\ntrain: images/val\nval: images/val\nnc: 1\nnames: ['product']\n",
         encoding="utf-8",
     )
-
-    class _FakeTensor:
-        def __init__(self, rows: list[Any]) -> None:
-            self._rows = rows
-
-        def cpu(self) -> _FakeTensor:
-            return self
-
-        def tolist(self) -> list[Any]:
-            return self._rows
-
-    class _FakeBoxes:
-        def __init__(self, xyxy: list[list[float]], conf: list[float], cls: list[float]) -> None:
-            self.xyxy = _FakeTensor(xyxy)
-            self.conf = _FakeTensor(conf)
-            self.cls = _FakeTensor(cls)
-
-        def __len__(self) -> int:
-            return len(self.conf._rows)
 
     observed_predict_kwargs: list[dict[str, object]] = []
 
@@ -1064,3 +1079,152 @@ def test_strict_splits_wiring_and_lenient_label_sha_error_fallback(
         )
     assert fallback_sha != VALID_SPLIT_SHA
     assert "falling back to content SHA-256" in caplog.text
+
+
+@pytest.mark.parametrize("tiling_enabled", [False, True])
+def test_ultralytics_predict_drops_degenerate_boxes_and_warns_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    tiling_enabled: bool,
+) -> None:
+    """Filter zero-height, zero-width, and NaN raw boxes in standard and tiled predict paths."""
+    img_a = tmp_path / "img_a.jpg"
+    img_b = tmp_path / "img_b.jpg"
+    Image.new("RGB", (640, 640), color=(180, 180, 180)).save(img_a)
+    Image.new("RGB", (640, 640), color=(180, 180, 180)).save(img_b)
+
+    raw_xyxy = [
+        [6.89, 0.0, 20.0, 0.0],  # zero-height border-clipped box
+        [10.0, 5.0, 10.0, 15.0],  # zero-width box
+        [float("nan"), 10.0, 30.0, 40.0],  # NaN coordinate box
+        [10.0, 10.0, 50.0, 60.0],  # valid box
+    ]
+    raw_conf = [0.0012, 0.0020, 0.0030, 0.88]
+    raw_cls = [0.0, 0.0, 0.0, 0.0]
+
+    class _DegenerateFakeYOLO:
+        def __init__(self, ckpt_path: str) -> None:
+            del ckpt_path
+            self._seen = 0
+
+        def predict(
+            self,
+            source: list[Any],
+            stream: bool = False,
+            **kwargs: object,
+        ) -> list[object]:
+            assert stream is True
+            del kwargs
+            out: list[object] = []
+            for _ in source:
+                if self._seen == 0:
+                    out.append(
+                        SimpleNamespace(boxes=_FakeBoxes(xyxy=raw_xyxy, conf=raw_conf, cls=raw_cls))
+                    )
+                else:
+                    out.append(
+                        SimpleNamespace(
+                            boxes=_FakeBoxes(
+                                xyxy=[[6.89, 0.0, 20.0, 0.0]],
+                                conf=[0.0015],
+                                cls=[0.0],
+                            )
+                        )
+                    )
+                self._seen += 1
+            return out
+
+    monkeypatch.setitem(
+        sys.modules,
+        "ultralytics",
+        SimpleNamespace(YOLO=_DegenerateFakeYOLO, __version__="8.4.236"),
+    )
+
+    base_d3 = load_train_config(Path("configs/d3_yolo26s.yaml"))
+    cfg = base_d3.model_copy(
+        update={
+            "tiling": base_d3.tiling.model_copy(update={"enabled": tiling_enabled}),
+            "mlflow": base_d3.mlflow.model_copy(update={"enabled": False}),
+        }
+    )
+    ckpt = tmp_path / "best.pt"
+    ckpt.write_bytes(b"fake-pt")
+    artifacts = TrainArtifacts(checkpoint_path=ckpt, output_dir=tmp_path)
+
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="src.training.train_detector"):
+        predictions = UltralyticsBackend().predict(
+            cfg,
+            artifacts,
+            {"img_a": img_a, "img_b": img_b},
+            nms_mode="nms_auto",
+        )
+
+    assert len(predictions) == 2
+    assert predictions[0].image_id == "img_a"
+    assert predictions[0].boxes == [
+        PredictedBox(x1=10.0, y1=10.0, x2=50.0, y2=60.0, score=0.88, class_id=0)
+    ]
+    assert predictions[1].image_id == "img_b"
+    assert predictions[1].boxes == []
+
+    warnings = [rec for rec in caplog.records if rec.levelname == "WARNING"]
+    assert len(warnings) == 1
+    msg = warnings[0].getMessage().lower()
+    assert "dropped 4 degenerate" in msg
+
+
+def test_push_hf_rejects_unknown_git_sha_and_tiled_export_skips_6dec_zero_boxes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """push_hf=True fails closed on git_sha='unknown'; sub-5e-7 boxes are omitted from YOLO txt without dropping in-memory eval."""
+    from src.inference.tiling import export_yolo_predictions_dir
+
+    # 1. export_yolo_predictions_dir skips sub-5e-7 normalized boxes that would round to 0.000000
+    preds_dir = tmp_path / "preds"
+    export_yolo_predictions_dir(
+        [
+            ImagePrediction(
+                image_id="tiny",
+                boxes=[
+                    PredictedBox(x1=10.0, y1=10.0, x2=10.0001, y2=20.0, score=0.9, class_id=0),
+                    PredictedBox(x1=20.0, y1=20.0, x2=60.0, y2=60.0, score=0.85, class_id=0),
+                ],
+            )
+        ],
+        {"tiny": (1000, 1000)},
+        preds_dir,
+    )
+    txt_lines = [
+        ln for ln in (preds_dir / "tiny.txt").read_text(encoding="utf-8").splitlines() if ln.strip()
+    ]
+    assert len(txt_lines) == 1
+    assert txt_lines[0].startswith("0 0.040000 0.040000 0.040000 0.040000")
+
+    # 2. run_training_pipeline refuses push_hf=True when repo_dir resolves git_sha='unknown'
+    non_git_dir = tmp_path / "no_git"
+    non_git_dir.mkdir()
+    data_yaml = _create_synthetic_yolo_dataset(tmp_path / "dataset")
+    base_cfg = load_train_config(Path("configs/d2_yolo11s.yaml"))
+    cfg = base_cfg.model_copy(
+        update={"mlflow": base_cfg.mlflow.model_copy(update={"enabled": False})}
+    )
+
+    push_calls: list[str] = []
+    monkeypatch.setattr(
+        "src.training.train_detector.push_artifact",
+        lambda *args, **kwargs: push_calls.append("called") or "",
+    )
+    with pytest.raises(RuntimeError, match="git_sha='unknown'"):
+        run_training_pipeline(
+            cfg,
+            data_yaml=data_yaml,
+            output_dir=tmp_path / "runs",
+            manifest_out=tmp_path / "out" / "d2.json",
+            push_hf=True,
+            repo_dir=non_git_dir,
+            backend=_FakeDetectorBackend(),
+        )
+    assert push_calls == []

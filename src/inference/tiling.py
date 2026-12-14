@@ -22,6 +22,10 @@ from PIL import Image
 from src.evaluation.detection_eval import ImagePrediction, PredictedBox
 
 InputMode = Literal["static_photo", "video"]
+SourcePolicy = Literal["public_benchmark_exempt", "stage0_sanitized"]
+_ALLOWED_SOURCE_POLICIES: frozenset[str] = frozenset(
+    {"public_benchmark_exempt", "stage0_sanitized"}
+)
 TilePredictor = Callable[[NDArray[np.uint8]], Sequence["TileDetection"]]
 TileBatchPredictor = Callable[[Sequence[NDArray[np.uint8]]], Sequence[Sequence["TileDetection"]]]
 
@@ -175,12 +179,24 @@ def merge_tile_detections_nms(
     return merged[:max_det]
 
 
-def load_static_image_bgr(image_path: Path) -> NDArray[np.uint8]:
+def load_static_image_bgr(
+    image_path: Path,
+    *,
+    source_policy: SourcePolicy = "public_benchmark_exempt",
+) -> NDArray[np.uint8]:
     """Load an image file into a contiguous uint8 BGR array.
 
     Precondition: Public SKU-110K evaluation is exempt from Stage 0 privacy;
-    any future live store photo caller must pass Stage-0-sanitized images from ``src/data/privacy.py``.
+    any future live store photo caller must pass Stage-0-sanitized images from
+    ``src.data.privacy.FacePrivacyFilter``.
     """
+    if source_policy not in _ALLOWED_SOURCE_POLICIES:
+        raise ValueError(
+            f"Unsupported source_policy={source_policy!r} for load_static_image_bgr; "
+            "live or raw store media must first pass Stage-0 sanitization via "
+            "src.data.privacy.FacePrivacyFilter "
+            "(allowed: 'public_benchmark_exempt', 'stage0_sanitized')."
+        )
     if not image_path.is_file():
         raise FileNotFoundError(f"Static shelf image not found: {image_path}")
     decoded = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
@@ -363,9 +379,11 @@ def export_yolo_predictions_dir(
                 yc = min(1.0, max(0.0, ((y1 + y2) / 2.0) / float(height)))
                 bw = min(1.0, max(0.0, (x2 - x1) / float(width)))
                 bh = min(1.0, max(0.0, (y2 - y1) / float(height)))
-                if bw <= 0.0 or bh <= 0.0:
+                bw_str = f"{bw:.6f}"
+                bh_str = f"{bh:.6f}"
+                if bw <= 0.0 or bh <= 0.0 or bw_str == "0.000000" or bh_str == "0.000000":
                     continue
-                lines.append(f"{box.class_id} {xc:.6f} {yc:.6f} {bw:.6f} {bh:.6f} {box.score:.6f}")
+                lines.append(f"{box.class_id} {xc:.6f} {yc:.6f} {bw_str} {bh_str} {box.score:.6f}")
 
         content = ("\n".join(lines) + "\n") if lines else ""
         out_txt.write_text(content, encoding="utf-8")

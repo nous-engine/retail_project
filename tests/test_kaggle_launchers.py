@@ -3,12 +3,27 @@
 from __future__ import annotations
 
 import ast
+import importlib.util
 import json
 import re
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from pydantic import ValidationError
+from src.evaluation.detection_eval import (
+    BoxXYXY,
+    EvalManifest,
+    GroundTruthImage,
+    ImagePrediction,
+    PredictedBox,
+    evaluate_detections,
+    run_goldman_sweep,
+    write_eval_manifest,
+)
 from src.training.config import load_train_config
+from src.training.train_detector import get_git_sha
 
 CP1_HF_SHA = "1b1449d76141035377280448292818c0be15fc26"
 _SECRET_LITERAL_RE = re.compile(r"hf_[A-Za-z0-9]{10,}")
@@ -121,18 +136,19 @@ def test_d3_config_tiling_defaults_kernel_metadata_and_cli_parsing(
     assert plan["strict_splits"] is False
     assert plan["nms_modes"] == ["nms_auto"]
 
-    # Without --tiling, D3 keeps both dual-head modes; explicit --nms-modes overrides --tiling default
+    # Without --tiling, D3 keeps both dual-head modes; combining --tiling with end2end_no_nms fails closed
     assert train_d3.main(["--smoke-dual-head", "--dry-run"]) == 0
     smoke_plan = json.loads(capsys.readouterr().out)
     assert smoke_plan["nms_modes"] == ["nms_auto", "end2end_no_nms"]
     assert smoke_plan["strict_splits"] is False
 
-    assert (
-        train_d3.main(["--tiling", "--nms-modes", "nms_auto", "end2end_no_nms", "--dry-run"]) == 0
-    )
-    override_plan = json.loads(capsys.readouterr().out)
-    assert override_plan["nms_modes"] == ["nms_auto", "end2end_no_nms"]
-    assert override_plan["strict_splits"] is True
+    with pytest.raises(ValidationError, match="cross-tile greedy NMS contradicts end2end_no_nms"):
+        train_d3.main(["--tiling", "--nms-modes", "nms_auto", "end2end_no_nms", "--dry-run"])
+
+    assert train_d3.main(["--tiling", "--nms-modes", "nms_auto", "--dry-run"]) == 0
+    tiled_plan = json.loads(capsys.readouterr().out)
+    assert tiled_plan["nms_modes"] == ["nms_auto"]
+    assert tiled_plan["strict_splits"] is True
 
     with pytest.raises(ValueError, match="cannot be combined"):
         train_d3.main(["--smoke-dual-head", "--push-hf"])
@@ -243,3 +259,147 @@ def test_train_d2_cli_parsing_and_dry_run(capsys: pytest.CaptureFixture[str]) ->
     assert plan_1280["effective_imgsz"] == 1280
     assert plan_1280["push_hf"] is False
     assert plan_1280["strict_splits"] is False
+
+
+def test_train_d2_render_plots_and_git_sha_from_kaggle_working(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """train_d2._render_plots writes both PNGs without TypeError; get_git_sha works outside repo cwd."""
+    script_path = Path("notebooks/kaggle/d2_sku110k/train_d2.py").resolve()
+    repo_root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("train_d2_plots", script_path)
+    assert spec is not None and spec.loader is not None
+    train_d2 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(train_d2)
+
+    gts = [
+        GroundTruthImage(
+            image_id="shelf_1",
+            width=200,
+            height=200,
+            boxes=[BoxXYXY(x1=10.0, y1=10.0, x2=50.0, y2=50.0)],
+        )
+    ]
+    preds = [
+        ImagePrediction(
+            image_id="shelf_1",
+            boxes=[PredictedBox(x1=10.0, y1=10.0, x2=50.0, y2=50.0, score=0.9, class_id=0)],
+        )
+    ]
+    sweep = run_goldman_sweep(gts, preds, conf_thresholds=[0.25, 0.5], iou_thresholds=[0.7])
+    metrics, counts = evaluate_detections(gts, preds, conf_threshold=0.25, iou_threshold=0.7)
+    manifest = EvalManifest(
+        run_id="d2_yolo11s_640",
+        experiment_id="D2",
+        created_at_utc="2026-12-14T00:00:00+00:00",
+        git_sha="a" * 40,
+        dataset_name="sku110k",
+        split="val",
+        split_manifest_sha256="b" * 64,
+        model_family="yolo11s.pt",
+        inference_params={"nms_mode": "nms_auto", "max_det": 1000},
+        headline_metrics=metrics,
+        goldman_sweep=sweep,
+        per_image_counts=counts,
+    )
+    manifest_path = tmp_path / "d2_yolo11s_640.json"
+    write_eval_manifest(manifest, manifest_path)
+
+    outputs_dir = tmp_path / "outputs"
+    monkeypatch.setattr(train_d2, "OUTPUTS_DIR", outputs_dir)
+    train_d2._render_plots(manifest_path, "d2_yolo11s_640")
+    assert (outputs_dir / "d2_yolo11s_640_goldman.png").is_file()
+    assert (outputs_dir / "d2_yolo11s_640_res.png").is_file()
+
+    # Simulate /kaggle/working cwd outside git repo
+    monkeypatch.chdir(tmp_path)
+    sha_explicit = get_git_sha(repo_dir=repo_root)
+    assert re.fullmatch(r"[0-9a-f]{40}", sha_explicit) is not None
+    sha_fallback = get_git_sha()
+    assert sha_fallback == sha_explicit
+
+
+def test_train_d3_unfused_fail_closed_and_mode_keyed_comparison(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """verify_checkpoint_unfused fails closed without is_fused(); comparison keys by nms_mode."""
+    script_path = Path("notebooks/kaggle/d3_sku110k/train_d3.py")
+    spec = importlib.util.spec_from_file_location("train_d3_guards", script_path)
+    assert spec is not None and spec.loader is not None
+    train_d3 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(train_d3)
+
+    ckpt = tmp_path / "best.pt"
+    ckpt.write_bytes(b"fake-pt")
+
+    class _MissingIsFusedYOLO:
+        def __init__(self, path: str) -> None:
+            del path
+            self.model = SimpleNamespace()
+
+    monkeypatch.setitem(sys.modules, "ultralytics", SimpleNamespace(YOLO=_MissingIsFusedYOLO))
+    with pytest.raises(RuntimeError, match="is_fused"):
+        train_d3.verify_checkpoint_unfused(ckpt)
+
+    gts = [
+        GroundTruthImage(
+            image_id="shelf_1",
+            width=200,
+            height=200,
+            boxes=[BoxXYXY(x1=10.0, y1=10.0, x2=50.0, y2=50.0)],
+        )
+    ]
+    preds = [
+        ImagePrediction(
+            image_id="shelf_1",
+            boxes=[PredictedBox(x1=10.0, y1=10.0, x2=50.0, y2=50.0, score=0.9, class_id=0)],
+        )
+    ]
+    sweep = run_goldman_sweep(gts, preds, conf_thresholds=[0.25], iou_thresholds=[0.7])
+    metrics, counts = evaluate_detections(gts, preds, conf_threshold=0.25, iou_threshold=0.7)
+    m_auto = EvalManifest(
+        run_id="d3_auto",
+        experiment_id="D3",
+        created_at_utc="2026-12-14T00:00:00+00:00",
+        git_sha="a" * 40,
+        dataset_name="sku110k",
+        split="val",
+        split_manifest_sha256="b" * 64,
+        model_family="yolo26s.pt",
+        inference_params={
+            "nms_mode": "nms_auto",
+            "predict_nms_arg": None,
+            "max_det": 1000,
+            "max_det_comparable_to_1000": True,
+        },
+        headline_metrics=metrics,
+        goldman_sweep=sweep,
+        per_image_counts=counts,
+    )
+    m_e2e = EvalManifest(
+        run_id="d3_e2e",
+        experiment_id="D3",
+        created_at_utc="2026-12-14T00:00:00+00:00",
+        git_sha="a" * 40,
+        dataset_name="sku110k",
+        split="val",
+        split_manifest_sha256="b" * 64,
+        model_family="yolo26s.pt",
+        inference_params={
+            "nms_mode": "end2end_no_nms",
+            "predict_nms_arg": False,
+            "max_det": 300,
+            "max_det_comparable_to_1000": False,
+            "max_det_cap_truncation_images": 0,
+            "pred_hit_max_det_cap_images": 0,
+        },
+        headline_metrics=metrics,
+        goldman_sweep=sweep,
+        per_image_counts=counts,
+    )
+    # Pass in reversed order to verify nms_mode-keyed lookup
+    summary = train_d3.compare_dual_head_manifests(m_e2e, m_auto, unfused_verified=True)
+    assert summary["nms_auto"]["run_id"] == "d3_auto"
+    assert summary["end2end_no_nms"]["run_id"] == "d3_e2e"

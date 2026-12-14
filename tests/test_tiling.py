@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+from typing import Any, cast
+
 import numpy as np
 import pytest
 from numpy.typing import NDArray
+from PIL import Image
 from pydantic import ValidationError
 from src.inference.tiling import (
     StaticTileSlicer,
@@ -12,6 +16,7 @@ from src.inference.tiling import (
     TileWindow,
     detections_to_predicted_boxes,
     generate_tile_windows,
+    load_static_image_bgr,
 )
 
 
@@ -119,3 +124,15 @@ def test_detections_to_predicted_boxes_rejects_non_zero_class_id() -> None:
         detections_to_predicted_boxes(
             [TileDetection(x1=1.0, y1=2.0, x2=10.0, y2=20.0, score=0.85, class_id=1)]
         )
+
+
+def test_load_static_image_bgr_enforces_stage0_source_policy(tmp_path: Path) -> None:
+    """load_static_image_bgr rejects unsupported source_policy values (e.g. raw store media)."""
+    img_path = tmp_path / "shelf.jpg"
+    Image.new("RGB", (32, 32), color=(128, 128, 128)).save(img_path)
+
+    loaded = load_static_image_bgr(img_path, source_policy="public_benchmark_exempt")
+    assert loaded.shape == (32, 32, 3)
+
+    with pytest.raises(ValueError, match="FacePrivacyFilter"):
+        load_static_image_bgr(img_path, source_policy=cast(Any, "raw_store_media"))

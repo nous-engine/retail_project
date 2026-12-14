@@ -410,3 +410,49 @@ def test_d1_audit_purges_stale_files_on_rerun(tmp_path: Path) -> None:
     assert not (export_dir / "labels" / "train" / "stale_orphan.txt").exists()
     verified = verify_yolo_export(export_dir)
     assert verified["train"]["image_count"] == 1
+
+
+def test_d1_refuses_overlapping_processed_dir_filters_non_images_and_rejects_zero_wh(
+    tmp_path: Path,
+) -> None:
+    """audit_and_convert_sku110k refuses processed_dir inside raw_dir; export filters non-images and verify rejects zero w/h."""
+    from src.data.audit_sku110k import export_yolo_dataset
+
+    raw_dir = tmp_path / "raw" / "sku110k"
+    _build_mock_sku110k(raw_dir)
+
+    with pytest.raises(ValueError, match="raw_dir"):
+        audit_and_convert_sku110k(
+            raw_dir=raw_dir,
+            processed_dir=raw_dir / "processed",
+            manifests_dir=tmp_path / "manifests",
+            reports_dir=tmp_path / "reports",
+            qa_dir=tmp_path / "qa",
+        )
+
+    processed_dir = tmp_path / "processed" / "detector"
+    manifests_dir = tmp_path / "manifests"
+    result = audit_and_convert_sku110k(
+        raw_dir=raw_dir,
+        processed_dir=processed_dir,
+        manifests_dir=manifests_dir,
+        reports_dir=tmp_path / "reports",
+        qa_dir=tmp_path / "qa",
+        qa_samples_per_split=1,
+    )
+
+    # Non-image stray file in processed_dir/images/train is skipped by export_yolo_dataset
+    (processed_dir / "images" / "train" / ".DS_Store").write_bytes(b"junk")
+    export_dir = tmp_path / "export_clean"
+    export_yolo_dataset(processed_dir, result.splits_manifest_path, export_dir)
+    assert not (export_dir / "images" / "train" / ".DS_Store").exists()
+
+    # Exporting over processed_dir itself refuses to delete source
+    with pytest.raises(ValueError, match="overlaps protected source"):
+        export_yolo_dataset(processed_dir, result.splits_manifest_path, processed_dir)
+
+    # Zero width/height in exported label fails verify_yolo_export
+    lbl_file = export_dir / "labels" / "train" / "train_0.txt"
+    lbl_file.write_text("0 0.500000 0.500000 0.000000 0.500000\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Non-positive YOLO width/height"):
+        verify_yolo_export(export_dir)

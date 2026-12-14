@@ -63,7 +63,12 @@ def verify_checkpoint_unfused(checkpoint_path: Path) -> bool:
     model = YOLO(str(checkpoint_path))
     nn_model = getattr(model, "model", None)
     is_fused_fn = getattr(nn_model, "is_fused", None)
-    if callable(is_fused_fn) and bool(is_fused_fn()):
+    if not callable(is_fused_fn):
+        raise RuntimeError(
+            f"Loaded model for {checkpoint_path} lacks a callable model.is_fused() method; "
+            "cannot verify D3 checkpoint is unfused."
+        )
+    if bool(is_fused_fn()):
         raise RuntimeError(
             f"Checkpoint {checkpoint_path} is fused; D3 dual-head weights must remain unfused."
         )
@@ -259,6 +264,17 @@ def compare_dual_head_manifests(
     unfused_verified: bool,
 ) -> dict[str, Any]:
     """Validate and summarize D3 nms_auto (max_det=1000) vs end2end_no_nms (300 cap)."""
+    by_mode = {m.inference_params.get("nms_mode"): m for m in (auto_manifest, e2e_manifest)}
+    resolved_auto = by_mode.get("nms_auto")
+    resolved_e2e = by_mode.get("end2end_no_nms")
+    if resolved_auto is None or resolved_e2e is None:
+        raise RuntimeError(
+            "D3 dual-head comparison requires both 'nms_auto' and 'end2end_no_nms' manifests; "
+            f"got modes {sorted(str(k) for k in by_mode)!r}."
+        )
+    auto_manifest = resolved_auto
+    e2e_manifest = resolved_e2e
+
     if auto_manifest.inference_params.get("predict_nms_arg") is not None:
         raise RuntimeError("D3 nms_auto manifest expected predict_nms_arg=None")
     if auto_manifest.inference_params.get("max_det") != 1000:
@@ -490,7 +506,12 @@ def main(argv: list[str] | None = None) -> int:
 
     sys.path.insert(0, str(repo_root))
     from src.training.config import DetectorTrainConfig
-    from src.training.train_detector import run_training_pipeline
+    from src.training.train_detector import get_git_sha, run_training_pipeline
+
+    if push_hf and get_git_sha(repo_dir=repo_root) == "unknown":
+        raise RuntimeError(
+            f"Cannot push D3 artifacts to HF Hub with git_sha='unknown' (repo_dir={repo_root})."
+        )
 
     cfg_path = args.config if args.config is not None else repo_root / DEFAULT_CONFIG_REL
     resolved_dict = _build_resolved_config_dict(cfg_path, args)
@@ -532,6 +553,7 @@ def main(argv: list[str] | None = None) -> int:
         push_hf=push_hf,
         strict_splits=strict_splits,
         splits_csv_path=splits_csv_path,
+        repo_dir=repo_root,
     )
     ckpt_path = RUNS_DIR / config.run_id / "weights" / "best.pt"
     if not ckpt_path.is_file():
@@ -548,10 +570,20 @@ def main(argv: list[str] | None = None) -> int:
         summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
         logger.info("D3 dual-head comparison -> %s", json.dumps(summary))
 
-    for mode_name in ("nms_auto", "end2end_no_nms"):
-        mode_manifest = manifest_base.with_name(f"{manifest_base.stem}_{mode_name}.json")
-        if mode_manifest.is_file():
-            _render_plots(repo_root, mode_manifest, mode_name)
+    if len(manifests) == 1:
+        mode_name = str(manifests[0].inference_params.get("nms_mode") or "nms_auto")
+        if manifest_base.is_file():
+            _render_plots(repo_root, manifest_base, mode_name)
+        else:
+            logger.warning("Expected manifest missing for plotting: %s", manifest_base)
+    else:
+        for manifest in manifests:
+            mode_name = str(manifest.inference_params.get("nms_mode") or "unknown")
+            mode_manifest = manifest_base.with_name(f"{manifest_base.stem}_{mode_name}.json")
+            if mode_manifest.is_file():
+                _render_plots(repo_root, mode_manifest, mode_name)
+            else:
+                logger.warning("Expected manifest missing for plotting: %s", mode_manifest)
 
     return 0
 
