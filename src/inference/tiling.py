@@ -182,7 +182,7 @@ def merge_tile_detections_nms(
 def load_static_image_bgr(
     image_path: Path,
     *,
-    source_policy: SourcePolicy = "public_benchmark_exempt",
+    source_policy: SourcePolicy,
 ) -> NDArray[np.uint8]:
     """Load an image file into a contiguous uint8 BGR array.
 

@@ -150,9 +150,9 @@ def main(argv: list[str] | None = None) -> int:
     base = args.data_yaml.parent if args.data_yaml is not None else ds_root
     splits_csv = base / "splits.csv" if (base / "splits.csv").is_file() else None
     kw = {"data_yaml": data_yaml, "splits_csv_path": splits_csv, "repo_dir": repo_root, **common}
-    run_training_pipeline(config, **kw)
+    run_training_pipeline(config, verify_cuda=WORKING_DIR.is_dir(), **kw)
     _render_plots(manifest_path, config.run_id)
-    logger.info("D2 training and evaluation complete -> %s", manifest_path)
+    print(f"[D2] Training and evaluation complete -> {manifest_path}", flush=True)
     return 0
 
 

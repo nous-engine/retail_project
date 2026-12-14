@@ -823,6 +823,15 @@ def export_yolo_dataset(
     return export_dir
 
 
+def _parse_export_int(row: dict[str, str], col: str, split: str, *, default: str = "") -> int:
+    """Parse an integer column from an exported splits.csv row with contextual error reporting."""
+    raw = (row.get(col) or default).strip()
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise ValueError(f"Exported split {split!r}: invalid {col}={raw!r}") from exc
+
+
 def verify_yolo_export(
     export_dir: Path,
     *,
@@ -883,15 +892,15 @@ def verify_yolo_export(
                 f"lbls_only={sorted(set(lbl_stems) - set(img_stems))[:5]}"
             )
 
-        expected_img_count = int((row.get("image_count") or "").strip())
+        expected_img_count = _parse_export_int(row, "image_count", split)
         if len(img_files) != expected_img_count:
             raise ValueError(
                 f"Exported split {split!r} image_count mismatch: "
                 f"actual={len(img_files)} vs manifest={expected_img_count}"
             )
 
-        expected_box_count = int((row.get("valid_box_count") or "").strip())
-        clipped_box_count = int((row.get("clipped_box_count") or "0").strip())
+        expected_box_count = _parse_export_int(row, "valid_box_count", split)
+        clipped_box_count = _parse_export_int(row, "clipped_box_count", split, default="0")
         if clipped_box_count < 0 or clipped_box_count > expected_box_count:
             raise ValueError(
                 f"Exported split {split!r} invalid clipped_box_count={clipped_box_count} "

@@ -127,12 +127,18 @@ def test_detections_to_predicted_boxes_rejects_non_zero_class_id() -> None:
 
 
 def test_load_static_image_bgr_enforces_stage0_source_policy(tmp_path: Path) -> None:
-    """load_static_image_bgr rejects unsupported source_policy values (e.g. raw store media)."""
+    """load_static_image_bgr requires source_policy and rejects unsupported policies."""
     img_path = tmp_path / "shelf.jpg"
     Image.new("RGB", (32, 32), color=(128, 128, 128)).save(img_path)
 
-    loaded = load_static_image_bgr(img_path, source_policy="public_benchmark_exempt")
-    assert loaded.shape == (32, 32, 3)
+    with pytest.raises(TypeError, match="source_policy"):
+        cast(Any, load_static_image_bgr)(img_path)
+
+    loaded_exempt = load_static_image_bgr(img_path, source_policy="public_benchmark_exempt")
+    assert loaded_exempt.shape == (32, 32, 3)
+
+    loaded_sanitized = load_static_image_bgr(img_path, source_policy="stage0_sanitized")
+    assert loaded_sanitized.shape == (32, 32, 3)
 
     with pytest.raises(ValueError, match="FacePrivacyFilter"):
         load_static_image_bgr(img_path, source_policy=cast(Any, "raw_store_media"))

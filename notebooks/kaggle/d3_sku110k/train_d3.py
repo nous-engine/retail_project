@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,7 @@ RUNS_DIR = WORKING_DIR / "runs" / "d3"
 OUTPUTS_DIR = WORKING_DIR / "outputs"
 DEFAULT_CONFIG_REL = Path("configs/d3_yolo26s.yaml")
 MIN_DUAL_HEAD_ULTRALYTICS = (8, 4, 225)
+_VALID_IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff")
 _GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _VERSION_RE = re.compile(r"^\s*(\d+)\.(\d+)\.(\d+)")
 
@@ -147,6 +149,27 @@ def _write_sku110k_yaml(dest_yaml: Path) -> Path:
     return dest_yaml
 
 
+def _count_non_empty_lines(label_path: Path) -> int:
+    with label_path.open("r", encoding="utf-8") as fh:
+        return sum(1 for line in fh if line.strip())
+
+
+def _find_matching_image(img_dir: Path, stem: str) -> Path | None:
+    for ext in _VALID_IMAGE_SUFFIXES:
+        candidate = img_dir / f"{stem}{ext}"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _index_images_by_stem(img_dir: Path) -> dict[str, Path]:
+    by_stem: dict[str, Path] = {}
+    for img_path in sorted(img_dir.iterdir()):
+        if img_path.suffix.lower() in _VALID_IMAGE_SUFFIXES and img_path.is_file():
+            by_stem.setdefault(img_path.stem, img_path)
+    return by_stem
+
+
 def _prepare_dense_smoke_data_yaml(
     repo_root: Path,
     base_data_yaml: Path,
@@ -156,75 +179,100 @@ def _prepare_dense_smoke_data_yaml(
 ) -> Path:
     import yaml
 
+    t0 = time.monotonic()
     sys.path.insert(0, str(repo_root))
-    from src.training.train_detector import (
-        _resolve_split_dirs,
-        load_dataset_split_from_yaml,
-    )
+    from src.training.train_detector import _resolve_split_dirs
 
-    val_gts, val_paths = load_dataset_split_from_yaml(base_data_yaml, "val")
     val_img_dir, val_lbl_dir = _resolve_split_dirs(base_data_yaml, "val")
-    dense_val_gts = sorted(
-        (gt for gt in val_gts if len(gt.boxes) > 300),
-        key=lambda gt: (-len(gt.boxes), gt.image_id),
-    )
-    if not dense_val_gts:
+    lbl_candidates: list[tuple[int, str, Path]] = []
+    for lbl_path in sorted(val_lbl_dir.iterdir()):
+        if lbl_path.suffix.lower() != ".txt" or not lbl_path.is_file():
+            continue
+        lbl_candidates.append((_count_non_empty_lines(lbl_path), lbl_path.stem, lbl_path))
+
+    # Prefer >300-box dense shelves; (-box_count, stem) ranks densest shelves first deterministically.
+    lbl_candidates.sort(key=lambda item: (-item[0], item[1]))
+
+    val_fallback_by_stem: dict[str, Path] | None = None
+    matched_val: list[tuple[int, Path, Path]] = []
+    target_val_pool = max(1, max_images) + 2
+    for box_count, stem, lbl_path in lbl_candidates:
+        src_img = _find_matching_image(val_img_dir, stem)
+        if src_img is None:
+            if val_fallback_by_stem is None:
+                val_fallback_by_stem = _index_images_by_stem(val_img_dir)
+            src_img = val_fallback_by_stem.get(stem)
+        if src_img is None:
+            continue
+        matched_val.append((box_count, src_img, lbl_path))
+        if len(matched_val) >= target_val_pool:
+            break
+
+    if not matched_val:
         raise RuntimeError(
-            "No SKU-110K validation images with >300 GT boxes found for --smoke-dual-head."
+            f"No matched SKU-110K validation image/label pairs found in {val_img_dir} and {val_lbl_dir}."
+        )
+
+    selected_val = matched_val[:max_images]
+    val_items: list[tuple[Path, Path]] = [
+        (src_img, src_lbl) for _, src_img, src_lbl in selected_val
+    ]
+    val_stems = {src_img.stem for src_img, _ in val_items}
+    max_boxes = max(box_count for box_count, _, _ in selected_val)
+    if max_boxes <= 300:
+        logger.warning(
+            "No SKU-110K validation images with >300 boxes found (max_boxes=%d); using densest available.",
+            max_boxes,
         )
 
     base_cfg = yaml.safe_load(base_data_yaml.read_text(encoding="utf-8"))
-    selected_val = dense_val_gts[:max_images]
-    val_items: list[tuple[Path, Path]] = [
-        (val_paths[gt.image_id], val_lbl_dir / f"{val_paths[gt.image_id].stem}.txt")
-        for gt in selected_val
-    ]
-    val_names = {src_img.name for src_img, _ in val_items}
     train_items: list[tuple[Path, Path]] = []
 
     if isinstance(base_cfg, dict) and "train" in base_cfg:
-        train_img_dir, train_lbl_dir = _resolve_split_dirs(base_data_yaml, "train")
-        if train_img_dir != val_img_dir:
-            train_gts, train_paths = load_dataset_split_from_yaml(base_data_yaml, "train")
-            for gt in sorted(train_gts, key=lambda item: (-len(item.boxes), item.image_id)):
-                src_img = train_paths[gt.image_id]
-                if src_img.name in val_names:
-                    continue
-                train_items.append((src_img, train_lbl_dir / f"{src_img.stem}.txt"))
-                if len(train_items) >= 2:
-                    break
+        try:
+            train_img_dir, train_lbl_dir = _resolve_split_dirs(base_data_yaml, "train")
+        except FileNotFoundError as exc:
+            logger.warning(
+                "Train split directory missing (%s); falling back to val-only disjoint smoke split.",
+                exc,
+            )
+        else:
+            if train_img_dir != val_img_dir:
+                for src_img in sorted(train_img_dir.iterdir()):
+                    if src_img.suffix.lower() not in _VALID_IMAGE_SUFFIXES or not src_img.is_file():
+                        continue
+                    if src_img.stem in val_stems:
+                        continue
+                    src_lbl = train_lbl_dir / f"{src_img.stem}.txt"
+                    if not src_lbl.is_file() or _count_non_empty_lines(src_lbl) <= 0:
+                        continue
+                    train_items.append((src_img, src_lbl))
+                    if len(train_items) >= 2:
+                        break
 
     if not train_items:
-        val_ids = {gt.image_id for gt in selected_val}
-        extra_pool = sorted(
-            (gt for gt in val_gts if gt.image_id not in val_ids),
-            key=lambda gt: (-len(gt.boxes), gt.image_id),
-        )
+        extra_pool = [
+            (box_count, src_img, src_lbl)
+            for box_count, src_img, src_lbl in matched_val[max_images:]
+            if src_img.stem not in val_stems
+        ]
         if extra_pool:
-            train_items = [
-                (val_paths[gt.image_id], val_lbl_dir / f"{val_paths[gt.image_id].stem}.txt")
-                for gt in extra_pool[:2]
-            ]
+            train_items = [(src_img, src_lbl) for _, src_img, src_lbl in extra_pool[:2]]
         else:
             if len(selected_val) < 2:
                 raise RuntimeError(
                     "Need at least 2 images to construct disjoint smoke train and val splits."
                 )
             train_count = min(2, len(selected_val) - 1)
-            train_gts_part = selected_val[-train_count:]
-            val_gts_part = selected_val[:-train_count]
-            train_items = [
-                (val_paths[gt.image_id], val_lbl_dir / f"{val_paths[gt.image_id].stem}.txt")
-                for gt in train_gts_part
-            ]
-            val_items = [
-                (val_paths[gt.image_id], val_lbl_dir / f"{val_paths[gt.image_id].stem}.txt")
-                for gt in val_gts_part
-            ]
+            train_part = selected_val[-train_count:]
+            val_part = selected_val[:-train_count]
+            train_items = [(src_img, src_lbl) for _, src_img, src_lbl in train_part]
+            val_items = [(src_img, src_lbl) for _, src_img, src_lbl in val_part]
+            max_boxes = max(box_count for box_count, _, _ in val_part)
 
-    train_names = {src_img.name for src_img, _ in train_items}
-    val_names = {src_img.name for src_img, _ in val_items}
-    if not train_items or not val_items or not train_names.isdisjoint(val_names):
+    train_stems = {src_img.stem for src_img, _ in train_items}
+    val_stems = {src_img.stem for src_img, _ in val_items}
+    if not train_items or not val_items or not train_stems.isdisjoint(val_stems):
         raise RuntimeError("Smoke train and val splits must both be non-empty and disjoint.")
 
     if smoke_root.exists():
@@ -253,6 +301,13 @@ def _prepare_dense_smoke_data_yaml(
             sort_keys=False,
         ),
         encoding="utf-8",
+    )
+    logger.info(
+        "Prepared dense smoke subset: %d train, %d val (max_boxes=%d) in %.1fs",
+        len(train_items),
+        len(val_items),
+        max_boxes,
+        time.monotonic() - t0,
     )
     return smoke_yaml
 
@@ -470,9 +525,20 @@ def main(argv: list[str] | None = None) -> int:
     if args.smoke_dual_head and args.push_hf is True:
         raise ValueError("--smoke-dual-head cannot be combined with --push-hf.")
     push_hf = (not args.smoke_dual_head) if args.push_hf is None else bool(args.push_hf)
-    strict_splits = (
-        (not args.smoke_dual_head) if args.strict_splits is None else bool(args.strict_splits)
-    )
+    if args.smoke_dual_head:
+        if args.strict_splits is True:
+            logger.info(
+                "Skipping strict 588-image splits.csv enforcement for synthetic dense smoke subset "
+                "(--smoke-dual-head overrides --strict-splits to strict_splits=False)."
+            )
+        else:
+            logger.info(
+                "Skipping strict 588-image splits.csv enforcement for synthetic dense smoke subset "
+                "(strict_splits=False)."
+            )
+        strict_splits = False
+    else:
+        strict_splits = True if args.strict_splits is None else bool(args.strict_splits)
 
     if args.dry_run:
         local_repo_root = _local_repo_root()
@@ -554,10 +620,12 @@ def main(argv: list[str] | None = None) -> int:
         strict_splits=strict_splits,
         splits_csv_path=splits_csv_path,
         repo_dir=repo_root,
+        verify_cuda=WORKING_DIR.is_dir(),
     )
     ckpt_path = RUNS_DIR / config.run_id / "weights" / "best.pt"
     if not ckpt_path.is_file():
         ckpt_path = RUNS_DIR / config.run_id / "weights" / "last.pt"
+    print(f"[D3] Verifying unfused checkpoint -> {ckpt_path}", flush=True)
     unfused_ok = verify_checkpoint_unfused(ckpt_path)
 
     if len(manifests) == 2:
@@ -568,11 +636,13 @@ def main(argv: list[str] | None = None) -> int:
         )
         summary_path = OUTPUTS_DIR / f"{config.run_id}_dual_head_summary.json"
         summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        print(f"[D3] Dual-head comparison -> {summary_path}", flush=True)
         logger.info("D3 dual-head comparison -> %s", json.dumps(summary))
 
     if len(manifests) == 1:
         mode_name = str(manifests[0].inference_params.get("nms_mode") or "nms_auto")
         if manifest_base.is_file():
+            print(f"[D3] Rendering evaluation plots ({mode_name}) -> {OUTPUTS_DIR}", flush=True)
             _render_plots(repo_root, manifest_base, mode_name)
         else:
             logger.warning("Expected manifest missing for plotting: %s", manifest_base)
@@ -581,10 +651,15 @@ def main(argv: list[str] | None = None) -> int:
             mode_name = str(manifest.inference_params.get("nms_mode") or "unknown")
             mode_manifest = manifest_base.with_name(f"{manifest_base.stem}_{mode_name}.json")
             if mode_manifest.is_file():
+                print(
+                    f"[D3] Rendering evaluation plots ({mode_name}) -> {OUTPUTS_DIR}",
+                    flush=True,
+                )
                 _render_plots(repo_root, mode_manifest, mode_name)
             else:
                 logger.warning("Expected manifest missing for plotting: %s", mode_manifest)
 
+    print(f"[D3] Training and evaluation complete -> {OUTPUTS_DIR}", flush=True)
     return 0
 
 

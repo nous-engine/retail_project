@@ -12,7 +12,9 @@ import os
 import random
 import re
 import subprocess
+import sys
 import tempfile
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -23,7 +25,6 @@ import numpy as np
 import yaml
 from PIL import Image
 
-from src.data.audit_sku110k import compute_labels_dir_sha256
 from src.data.hf_registry import push_artifact
 from src.evaluation.detection_eval import (
     DetectionMetrics,
@@ -57,6 +58,10 @@ _COMMIT_SHA_RE = re.compile(r"(?:^|/)([0-9a-f]{40})(?:$|[/?#])")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _END2END_MAX_DET = 300
 _ULTRALYTICS_MIN_DUAL_HEAD_VERSION = (8, 4, 225)
+_ALLOWED_BENCHMARK_DATASETS_FOR_TILING: frozenset[str] = frozenset({"sku110k"})
+_VALID_IMAGE_SUFFIXES: frozenset[str] = frozenset(
+    {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
+)
 _DEFAULT_SPLITS_CSV = Path(__file__).resolve().parents[2] / "data" / "manifests" / "splits.csv"
 _DFINE_NOT_IMPLEMENTED_MSG = (
     "DFineBackend real training/inference and 6-field YOLO exporter are scheduled for "
@@ -269,6 +274,8 @@ def _resolve_split_shas(
             )
             labels_match = False
         elif data_yaml.is_file():
+            from src.data.audit_sku110k import compute_labels_dir_sha256
+
             try:
                 _, labels_dir = _resolve_split_dirs(data_yaml, split)
                 actual_label_sha = compute_labels_dir_sha256(labels_dir)
@@ -378,6 +385,8 @@ def validate_splits_manifest_entry(
             raise ValueError(
                 f"Invalid label_sha256 {expected_label_sha!r} for split {split!r} in {splits_csv}"
             )
+        from src.data.audit_sku110k import compute_labels_dir_sha256
+
         _, labels_dir = _resolve_split_dirs(data_yaml, split)
         actual_label_sha = compute_labels_dir_sha256(labels_dir)
         if actual_label_sha != expected_label_sha:
@@ -527,6 +536,11 @@ class UltralyticsBackend:
         import ultralytics
         from ultralytics import YOLO
 
+        _verify_cuda_if_requested(
+            config,
+            import_torch_if_missing=getattr(ultralytics, "__file__", None) is not None,
+        )
+
         if "end2end_no_nms" in config.ultralytics.nms_modes:
             self._check_ultralytics_version_for_dual_head(
                 str(getattr(ultralytics, "__version__", ""))
@@ -643,6 +657,17 @@ class UltralyticsBackend:
         nms_mode: NmsMode = "nms_auto",
     ) -> list[ImagePrediction]:
         """Run Ultralytics prediction on images using the unfused checkpoint."""
+        if (
+            config.tiling.enabled
+            and config.dataset_name not in _ALLOWED_BENCHMARK_DATASETS_FOR_TILING
+        ):
+            raise ValueError(
+                f"Tiled inference with source_policy='public_benchmark_exempt' is restricted to "
+                f"public benchmark datasets {sorted(_ALLOWED_BENCHMARK_DATASETS_FOR_TILING)}, got "
+                f"dataset_name={config.dataset_name!r}. Live or private store images must first be "
+                "sanitized via src.data.privacy.FacePrivacyFilter."
+            )
+
         import ultralytics
         from ultralytics import YOLO
 
@@ -655,6 +680,7 @@ class UltralyticsBackend:
         ordered_ids = sorted(image_paths)
         chunk_size = max(1, min(config.batch, 16))
         dropped_degenerate_boxes = 0
+        progress = _EvalProgressTracker(nms_mode, len(ordered_ids))
 
         if config.tiling.enabled:
             tile_w, tile_h = config.tiling.tile_size
@@ -690,7 +716,7 @@ class UltralyticsBackend:
                 return batch_dets
 
             tiled_predictions: list[ImagePrediction] = []
-            for image_id in ordered_ids:
+            for idx, image_id in enumerate(ordered_ids, start=1):
                 image_bgr = load_static_image_bgr(
                     image_paths[image_id], source_policy="public_benchmark_exempt"
                 )
@@ -706,6 +732,7 @@ class UltralyticsBackend:
                         boxes=detections_to_predicted_boxes(merged),
                     )
                 )
+                progress.update(idx)
             self._warn_dropped_degenerate_boxes(
                 dropped_degenerate_boxes, len(ordered_ids), nms_mode
             )
@@ -737,6 +764,7 @@ class UltralyticsBackend:
                     for x1, y1, x2, y2, score, class_id in valid_rows
                 ]
                 predictions.append(ImagePrediction(image_id=image_id, boxes=pred_boxes))
+            progress.update(start + len(chunk_ids))
         self._warn_dropped_degenerate_boxes(dropped_degenerate_boxes, len(ordered_ids), nms_mode)
         return predictions
 
@@ -948,6 +976,134 @@ def _resolve_manifest_path(
     )
 
 
+class _EvalProgressTracker:
+    """Emit throttled flushed evaluation progress lines across chunks or tiled images."""
+
+    def __init__(
+        self,
+        mode: str,
+        total: int,
+        *,
+        image_interval: int = 25,
+        time_interval_s: float = 15.0,
+    ) -> None:
+        self._mode = mode
+        self._total = total
+        self._image_interval = image_interval
+        self._time_interval_s = time_interval_s
+        self._start_t = time.monotonic()
+        self._last_log_t = self._start_t
+        self._last_log_done = 0
+
+    def update(self, done: int) -> None:
+        """Emit progress if interval elapsed or final image reached."""
+        if self._total <= 0:
+            return
+        now = time.monotonic()
+        if (
+            done >= self._total
+            or (done - self._last_log_done) >= self._image_interval
+            or (now - self._last_log_t) >= self._time_interval_s
+        ):
+            elapsed = now - self._start_t
+            pct = (100.0 * done) / float(self._total)
+            eta = (elapsed * (self._total - done) / float(done)) if 0 < done < self._total else 0.0
+            print(
+                f"[EVAL {self._mode}] {done}/{self._total} images ({pct:.1f}%) | "
+                f"elapsed={elapsed:.1f}s | eta={eta:.1f}s",
+                flush=True,
+            )
+            self._last_log_t = now
+            self._last_log_done = done
+
+
+def _requests_cuda_device(device: str) -> bool:
+    """Return True when an Ultralytics device string targets CUDA GPU(s)."""
+    normalized = str(device).strip().lower()
+    return normalized not in {"", "cpu", "mps"}
+
+
+def _verify_cuda_if_requested(
+    config: DetectorTrainConfig,
+    *,
+    import_torch_if_missing: bool = False,
+) -> None:
+    """Fail fast when CUDA is requested and loaded PyTorch reports no CUDA device."""
+    if config.backend != "ultralytics" or not _requests_cuda_device(config.ultralytics.device):
+        return
+    torch_mod: Any = sys.modules.get("torch")
+    if torch_mod is None and import_torch_if_missing:
+        try:
+            import torch as imported_torch
+
+            torch_mod = imported_torch
+        except ImportError:
+            torch_mod = None
+    if torch_mod is not None and not bool(torch_mod.cuda.is_available()):
+        raise RuntimeError(
+            f"CUDA device {config.ultralytics.device!r} requested for {config.run_id}, "
+            "but torch.cuda.is_available() returned False."
+        )
+
+
+def _emit_stage(stage_num: int, total_stages: int, label: str, t0: float) -> None:
+    """Emit a single-line flushed stage banner with elapsed wall-clock seconds."""
+    elapsed = time.monotonic() - t0
+    print(f"[STAGE {stage_num}/{total_stages}] {label} (elapsed={elapsed:.1f}s)", flush=True)
+
+
+def preflight_training(
+    config: DetectorTrainConfig,
+    *,
+    data_yaml: Path | None,
+    push_hf: bool = False,
+    strict_splits: bool = False,
+    repo_dir: Path | None = None,
+    git_sha: str | None = None,
+    verify_cuda: bool = False,
+) -> str:
+    """Run fast-fail (<2s) preflight checks and print flushed configuration summary."""
+    resolved_git_sha = git_sha if git_sha is not None else get_git_sha(repo_dir=repo_dir)
+    resolved_modes = [m.mode_name for m in _resolve_eval_modes_and_sweeps(config)]
+    print(
+        f"[PREFLIGHT] run_id={config.run_id} | imgsz={config.imgsz} | "
+        f"tiling={config.tiling.enabled} | nms_modes={resolved_modes} | "
+        f"strict_splits={strict_splits} | push_hf={push_hf} | git_sha={resolved_git_sha}",
+        flush=True,
+    )
+
+    if push_hf and resolved_git_sha == "unknown":
+        raise RuntimeError(
+            "Refusing to push artifacts to HF Hub with git_sha='unknown'; "
+            "pass a valid git repository via repo_dir."
+        )
+
+    if data_yaml is not None:
+        if not data_yaml.is_file():
+            raise FileNotFoundError(f"Dataset YAML not found: {data_yaml}")
+        val_images_dir, val_labels_dir = _resolve_split_dirs(data_yaml, "val")
+        val_image_count = sum(
+            1
+            for p in val_images_dir.iterdir()
+            if p.is_file() and p.suffix.lower() in _VALID_IMAGE_SUFFIXES
+        )
+        if val_image_count == 0:
+            raise ValueError(f"Validation images directory is empty: {val_images_dir}")
+        val_label_count = sum(
+            1 for p in val_labels_dir.iterdir() if p.is_file() and p.suffix.lower() == ".txt"
+        )
+        if val_label_count == 0:
+            raise ValueError(f"Validation labels directory is empty: {val_labels_dir}")
+        print(
+            f"[PREFLIGHT] dataset_yaml={data_yaml} | val_images={val_image_count} | "
+            f"val_labels={val_label_count}",
+            flush=True,
+        )
+
+    _verify_cuda_if_requested(config, import_torch_if_missing=verify_cuda)
+    return resolved_git_sha
+
+
 def run_training_pipeline(
     config: DetectorTrainConfig,
     *,
@@ -961,10 +1117,22 @@ def run_training_pipeline(
     repo_dir: Path | None = None,
     backend: DetectorBackend | None = None,
     ground_truths: Sequence[GroundTruthImage] | None = None,
+    verify_cuda: bool = False,
 ) -> list[EvalManifest]:
     """Run deterministic detector training, Goldman sweep evaluation, and manifest emission."""
     if require_mlflow and not config.mlflow.enabled:
         raise ValueError("--require-mlflow cannot be combined with mlflow.enabled=false")
+
+    pipeline_t0 = time.monotonic()
+    _emit_stage(1, 5, "Preflight & split verification", pipeline_t0)
+    git_sha = preflight_training(
+        config,
+        data_yaml=data_yaml if ground_truths is None else None,
+        push_hf=push_hf,
+        strict_splits=strict_splits,
+        repo_dir=repo_dir,
+        verify_cuda=verify_cuda,
+    )
 
     seed_everything(config.seed)
     active_backend = backend if backend is not None else _select_backend(config)
@@ -992,7 +1160,8 @@ def run_training_pipeline(
             dataset_name=config.dataset_name,
             splits_csv_path=splits_csv_path,
         )
-    git_sha = get_git_sha(repo_dir=repo_dir)
+
+    _emit_stage(2, 5, "Training detector", pipeline_t0)
     artifacts = active_backend.train(config, data_yaml, output_dir)
 
     resolved_modes = _resolve_eval_modes_and_sweeps(config)
@@ -1011,6 +1180,7 @@ def run_training_pipeline(
     conf_floor = config.ultralytics.predict_conf_floor if config.backend == "ultralytics" else 0.0
 
     for resolved in resolved_modes:
+        _emit_stage(3, 5, f"Running evaluation predictions ({resolved.mode_name})", pipeline_t0)
         predictions = active_backend.predict(
             config,
             artifacts,
@@ -1040,6 +1210,12 @@ def run_training_pipeline(
                 effective_max_det,
             )
 
+        _emit_stage(
+            4,
+            5,
+            f"Goldman AP-vs-MAE sweep & manifest export ({resolved.mode_name})",
+            pipeline_t0,
+        )
         sweep = run_goldman_sweep(
             loaded_gts,
             predictions,
@@ -1065,12 +1241,7 @@ def run_training_pipeline(
             )
         )
 
-    if push_hf and git_sha == "unknown":
-        raise RuntimeError(
-            "Refusing to push artifacts to HF Hub with git_sha='unknown'; "
-            "pass a valid git repository via repo_dir."
-        )
-
+    _emit_stage(5, 5, "Finalizing artifacts & HF Hub push", pipeline_t0)
     hf_weight_ref: str | None = None
     if push_hf and config.hf_hub.push_weights:
         remote_weight = f"{config.hf_hub.remote_dir.rstrip('/')}/{config.run_id}/{artifacts.checkpoint_path.name}"

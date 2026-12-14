@@ -1228,3 +1228,167 @@ def test_push_hf_rejects_unknown_git_sha_and_tiled_export_skips_6dec_zero_boxes(
             backend=_FakeDetectorBackend(),
         )
     assert push_calls == []
+
+
+def test_tiled_predict_rejects_non_benchmark_dataset_before_loading_images(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """UltralyticsBackend.predict rejects tiled non-benchmark dataset_name before loading images."""
+
+    def _forbid_image_load(*args: object, **kwargs: object) -> object:
+        raise AssertionError("load_static_image_bgr must not be called for non-benchmark datasets")
+
+    monkeypatch.setattr("src.training.train_detector.load_static_image_bgr", _forbid_image_load)
+
+    base_d2 = load_train_config(Path("configs/d2_yolo11s.yaml"))
+    non_benchmark_cfg = base_d2.model_copy(
+        update={
+            "dataset_name": "indian_store",
+            "tiling": base_d2.tiling.model_copy(update={"enabled": True}),
+        }
+    )
+    ckpt = tmp_path / "best.pt"
+    ckpt.write_bytes(b"fake-pt")
+
+    with pytest.raises(ValueError, match="FacePrivacyFilter"):
+        UltralyticsBackend().predict(
+            non_benchmark_cfg,
+            TrainArtifacts(checkpoint_path=ckpt, output_dir=tmp_path),
+            {"private_shelf": tmp_path / "private_shelf.jpg"},
+            nms_mode="nms_auto",
+        )
+
+
+def test_hoisted_git_sha_guard_stage_banners_and_eval_progress(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify git_sha guard fails before train(), and [STAGE 1/5]..[STAGE 5/5] + [EVAL ...] emit."""
+    from src.training.train_detector import preflight_training
+
+    data_yaml = _create_synthetic_yolo_dataset(tmp_path / "dataset")
+    base_cfg = load_train_config(Path("configs/d2_yolo11s.yaml"))
+    cfg = base_cfg.model_copy(
+        update={"mlflow": base_cfg.mlflow.model_copy(update={"enabled": False})}
+    )
+
+    # 1. Hoisted git_sha guard raises before active_backend.train is ever invoked
+    non_git_dir = tmp_path / "no_git"
+    non_git_dir.mkdir()
+    train_called = False
+
+    class _SpyBackend(_FakeDetectorBackend):
+        def train(
+            self,
+            config: DetectorTrainConfig,
+            data_yaml: Path,
+            output_dir: Path,
+        ) -> TrainArtifacts:
+            nonlocal train_called
+            train_called = True
+            return super().train(config, data_yaml, output_dir)
+
+    with pytest.raises(RuntimeError, match="git_sha='unknown'"):
+        run_training_pipeline(
+            cfg,
+            data_yaml=data_yaml,
+            output_dir=tmp_path / "runs_fail_sha",
+            manifest_out=tmp_path / "out" / "fail_sha.json",
+            push_hf=True,
+            repo_dir=non_git_dir,
+            backend=_SpyBackend(),
+        )
+    assert train_called is False
+
+    # 2. Preflight rejects missing/empty val dirs and unavailable CUDA when torch is loaded
+    empty_ds = tmp_path / "empty_ds"
+    (empty_ds / "images" / "val").mkdir(parents=True)
+    (empty_ds / "labels" / "val").mkdir(parents=True)
+    empty_yaml = empty_ds / "sku110k.yaml"
+    empty_yaml.write_text(f"path: {empty_ds}\nval: images/val\nnc: 1\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="empty"):
+        preflight_training(cfg, data_yaml=empty_yaml)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "torch",
+        SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False)),
+    )
+    with pytest.raises(RuntimeError, match="torch.cuda.is_available"):
+        preflight_training(cfg, data_yaml=data_yaml)
+    monkeypatch.delitem(sys.modules, "torch", raising=False)
+
+    # 3. Full pipeline emits [STAGE 1/5]..[STAGE 5/5] and UltralyticsBackend.predict emits [EVAL ...]
+    class _ProgressFakeYOLO:
+        def __init__(self, model_ref: str) -> None:
+            del model_ref
+
+        def train(self, **kwargs: object) -> None:
+            weights_dir = Path(str(kwargs["project"])) / str(kwargs["name"]) / "weights"
+            weights_dir.mkdir(parents=True, exist_ok=True)
+            (weights_dir / "best.pt").write_bytes(b"fake-pt")
+
+        def predict(
+            self,
+            source: list[Any],
+            stream: bool = False,
+            **kwargs: object,
+        ) -> list[object]:
+            assert stream is True
+            del kwargs
+            return [SimpleNamespace(boxes=None) for _ in source]
+
+    monkeypatch.setitem(
+        sys.modules,
+        "ultralytics",
+        SimpleNamespace(YOLO=_ProgressFakeYOLO, __version__="8.4.225"),
+    )
+
+    capsys.readouterr()
+    manifests = run_training_pipeline(
+        cfg,
+        data_yaml=data_yaml,
+        output_dir=tmp_path / "runs_ok",
+        manifest_out=tmp_path / "out" / "d2_ok.json",
+        push_hf=False,
+    )
+    assert len(manifests) == 1
+    out = capsys.readouterr().out
+    assert "[PREFLIGHT] run_id=" in out
+    for stage_idx in range(1, 6):
+        assert f"[STAGE {stage_idx}/5]" in out
+    assert "[EVAL nms_auto] 1/1 images (100.0%) | elapsed=" in out
+    assert " | eta=0.0s" in out
+
+    # Also verify tiled predict loop emits [EVAL ...]
+    tiled_cfg = cfg.model_copy(update={"tiling": cfg.tiling.model_copy(update={"enabled": True})})
+    ckpt = tmp_path / "runs_ok" / cfg.run_id / "weights" / "best.pt"
+    val_img = tmp_path / "dataset" / "images" / "val" / "shelf_001.jpg"
+    capsys.readouterr()
+    tiled_preds = UltralyticsBackend().predict(
+        tiled_cfg,
+        TrainArtifacts(checkpoint_path=ckpt, output_dir=tmp_path / "runs_ok" / cfg.run_id),
+        {"shelf_001": val_img},
+        nms_mode="nms_auto",
+    )
+    assert len(tiled_preds) == 1
+    tiled_out = capsys.readouterr().out
+    assert "[EVAL nms_auto] 1/1 images (100.0%) | elapsed=" in tiled_out
+
+    # Verify throttling: 30 images in chunks of 5 emits at 25/30 and 30/30 only
+    batch5_cfg = cfg.model_copy(update={"batch": 5})
+    many_imgs = {f"img_{idx:02d}": val_img for idx in range(30)}
+    capsys.readouterr()
+    batch5_preds = UltralyticsBackend().predict(
+        batch5_cfg,
+        TrainArtifacts(checkpoint_path=ckpt, output_dir=tmp_path / "runs_ok" / cfg.run_id),
+        many_imgs,
+        nms_mode="nms_auto",
+    )
+    assert len(batch5_preds) == 30
+    eval_lines = [ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("[EVAL ")]
+    assert len(eval_lines) == 2
+    assert "[EVAL nms_auto] 25/30 images (83.3%)" in eval_lines[0]
+    assert "[EVAL nms_auto] 30/30 images (100.0%)" in eval_lines[1]

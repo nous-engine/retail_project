@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import importlib.util
 import json
+import logging
 import re
 import sys
 from pathlib import Path
@@ -403,3 +404,169 @@ def test_train_d3_unfused_fail_closed_and_mode_keyed_comparison(
     summary = train_d3.compare_dual_head_manifests(m_e2e, m_auto, unfused_verified=True)
     assert summary["nms_auto"]["run_id"] == "d3_auto"
     assert summary["end2end_no_nms"]["run_id"] == "d3_e2e"
+
+
+def test_prepare_dense_smoke_data_yaml_no_image_decode_and_dense_selection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """_prepare_dense_smoke_data_yaml ranks by label lines without decoding images."""
+    import src.training.train_detector as train_detector
+
+    script_path = Path("notebooks/kaggle/d3_sku110k/train_d3.py")
+    spec = importlib.util.spec_from_file_location("train_d3_fast_smoke", script_path)
+    assert spec is not None and spec.loader is not None
+    train_d3 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(train_d3)
+
+    def _forbid_split_load(*args: object, **kwargs: object) -> object:
+        raise AssertionError("load_dataset_split_from_yaml must not be called")
+
+    monkeypatch.setattr(train_detector, "load_dataset_split_from_yaml", _forbid_split_load)
+
+    ds_root = tmp_path / "sku_ds"
+    for split in ("train", "val"):
+        (ds_root / "images" / split).mkdir(parents=True)
+        (ds_root / "labels" / split).mkdir(parents=True)
+
+    dummy_jpg = b"not-a-valid-jpeg-header"
+    # Train: colliding stem aaa_collide, empty label train_0, missing label train_1, valid train_2..train_4
+    (ds_root / "images" / "train" / "aaa_collide.jpg").write_bytes(dummy_jpg)
+    (ds_root / "labels" / "train" / "aaa_collide.txt").write_text(
+        "0 0.5 0.5 0.1 0.1\n", encoding="utf-8"
+    )
+    (ds_root / "images" / "train" / "train_0.jpg").write_bytes(dummy_jpg)
+    (ds_root / "labels" / "train" / "train_0.txt").write_text("\n   \n", encoding="utf-8")
+    (ds_root / "images" / "train" / "train_1.jpg").write_bytes(dummy_jpg)
+    for stem in ("train_2", "train_3", "train_4"):
+        (ds_root / "images" / "train" / f"{stem}.jpg").write_bytes(dummy_jpg)
+        (ds_root / "labels" / "train" / f"{stem}.txt").write_text(
+            "0 0.5 0.5 0.1 0.1\n", encoding="utf-8"
+        )
+
+    # Val: varying line counts with blank lines included
+    val_counts = {
+        "aaa_collide": 500,
+        "val_low": 10,
+        "val_mid": 305,
+        "val_high": 420,
+        "val_med": 350,
+    }
+    for stem, count in val_counts.items():
+        (ds_root / "images" / "val" / f"{stem}.jpg").write_bytes(dummy_jpg)
+        lines = ["0 0.5 0.5 0.05 0.05" for _ in range(count)]
+        lines.insert(1, "")
+        (ds_root / "labels" / "val" / f"{stem}.txt").write_text(
+            "\n".join(lines) + "\n", encoding="utf-8"
+        )
+
+    base_yaml = ds_root / "sku110k.yaml"
+    base_yaml.write_text(
+        "train: images/train\nval: images/val\nnc: 1\nnames: ['product']\n",
+        encoding="utf-8",
+    )
+
+    smoke_root = tmp_path / "smoke_out"
+    with caplog.at_level(logging.INFO, logger="kaggle_d3"):
+        smoke_yaml = train_d3._prepare_dense_smoke_data_yaml(
+            Path.cwd(), base_yaml, smoke_root, max_images=3
+        )
+
+    assert smoke_yaml.is_file()
+    train_stems = {p.stem for p in (smoke_root / "images" / "train").iterdir()}
+    val_stems = {p.stem for p in (smoke_root / "images" / "val").iterdir()}
+    assert train_stems == {"train_2", "train_3"}
+    assert val_stems == {"aaa_collide", "val_high", "val_med"}
+    assert train_stems.isdisjoint(val_stems)
+    assert "Prepared dense smoke subset: 2 train, 3 val (max_boxes=500) in " in caplog.text
+
+    # Missing train directory in YAML warns and falls back cleanly to val-only disjoint split
+    missing_train_root = tmp_path / "missing_train_ds"
+    (missing_train_root / "images" / "val").mkdir(parents=True)
+    (missing_train_root / "labels" / "val").mkdir(parents=True)
+    for stem in ("v1", "v2", "v3"):
+        (missing_train_root / "images" / "val" / f"{stem}.jpg").write_bytes(dummy_jpg)
+        (missing_train_root / "labels" / "val" / f"{stem}.txt").write_text(
+            "0 0.5 0.5 0.1 0.1\n", encoding="utf-8"
+        )
+    missing_train_yaml = missing_train_root / "sku110k.yaml"
+    missing_train_yaml.write_text(
+        "train: images/train\nval: images/val\nnc: 1\nnames: ['product']\n",
+        encoding="utf-8",
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="kaggle_d3"):
+        fallback_yaml = train_d3._prepare_dense_smoke_data_yaml(
+            Path.cwd(), missing_train_yaml, tmp_path / "smoke_missing_train", max_images=3
+        )
+    assert fallback_yaml.is_file()
+    assert "Train split directory missing" in caplog.text
+    fb_train = {p.stem for p in (tmp_path / "smoke_missing_train" / "images" / "train").iterdir()}
+    fb_val = {p.stem for p in (tmp_path / "smoke_missing_train" / "images" / "val").iterdir()}
+    assert fb_train and fb_val and fb_train.isdisjoint(fb_val)
+
+
+def test_train_d3_smoke_dual_head_overrides_strict_splits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """--smoke-dual-head forces strict_splits=False even when --strict-splits is passed."""
+    import src.training.train_detector as train_detector
+
+    script_path = Path("notebooks/kaggle/d3_sku110k/train_d3.py")
+    spec = importlib.util.spec_from_file_location("train_d3_strict_override", script_path)
+    assert spec is not None and spec.loader is not None
+    train_d3 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(train_d3)
+
+    with caplog.at_level(logging.INFO, logger="kaggle_d3"):
+        rc = train_d3.main(["--smoke-dual-head", "--strict-splits", "--dry-run"])
+    assert rc == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["smoke_dual_head"] is True
+    assert plan["strict_splits"] is False
+    assert "splits.csv" in caplog.text
+
+    # Also verify non-dry-run passes strict_splits=False to run_training_pipeline
+    ds_root = tmp_path / "sku_ds"
+    for split in ("train", "val"):
+        (ds_root / "images" / split).mkdir(parents=True)
+        (ds_root / "labels" / split).mkdir(parents=True)
+    for stem in ("tr_1", "tr_2"):
+        (ds_root / "images" / "train" / f"{stem}.jpg").write_bytes(b"dummy")
+        (ds_root / "labels" / "train" / f"{stem}.txt").write_text(
+            "0 0.5 0.5 0.1 0.1\n", encoding="utf-8"
+        )
+    dense_txt = "\n".join("0 0.5 0.5 0.05 0.05" for _ in range(305)) + "\n"
+    for stem in ("va_1", "va_2"):
+        (ds_root / "images" / "val" / f"{stem}.jpg").write_bytes(b"dummy")
+        (ds_root / "labels" / "val" / f"{stem}.txt").write_text(dense_txt, encoding="utf-8")
+    base_yaml = ds_root / "sku110k.yaml"
+    base_yaml.write_text(
+        "train: images/train\nval: images/val\nnc: 1\nnames: ['product']\n",
+        encoding="utf-8",
+    )
+
+    captured_calls: list[dict[str, object]] = []
+
+    def _fake_run_training_pipeline(*args: object, **kwargs: object) -> list[object]:
+        captured_calls.append({"args": args, "kwargs": kwargs})
+        return []
+
+    monkeypatch.setattr(train_d3, "WORKING_DIR", tmp_path / "missing_kaggle_working")
+    monkeypatch.setattr(train_d3, "OUTPUTS_DIR", tmp_path / "outputs")
+    monkeypatch.setattr(train_d3, "RUNS_DIR", tmp_path / "runs")
+    monkeypatch.setattr(train_d3, "assert_ultralytics_dual_head_version", lambda: (8, 4, 225))
+    monkeypatch.setattr(train_d3, "verify_checkpoint_unfused", lambda _path: True)
+    monkeypatch.setattr(train_detector, "run_training_pipeline", _fake_run_training_pipeline)
+
+    rc_pipeline = train_d3.main(
+        ["--smoke-dual-head", "--strict-splits", "--data-yaml", str(base_yaml)]
+    )
+    assert rc_pipeline == 0
+    assert len(captured_calls) == 1
+    assert captured_calls[0]["kwargs"]["strict_splits"] is False
+    assert captured_calls[0]["kwargs"]["push_hf"] is False
