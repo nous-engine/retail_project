@@ -63,7 +63,7 @@ jobs:
         run: uv run ruff format --check .
 
       - name: Mypy static type check
-        run: uv run mypy src tools/project_kb
+        run: uv run mypy src tools/project_kb tools/training_ops
 
       - name: Pytest smoke & unit suite
         run: uv run pytest -ra

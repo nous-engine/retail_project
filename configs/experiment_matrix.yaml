@@ -1,0 +1,308 @@
+# Team 29 MLOps Training Control Plane — Experiment Orchestration Catalog
+# Stores ONLY orchestration metadata (hosts, dependencies, split SHAs, launch routing).
+# Never duplicate training hyperparameters (lr, epochs, batch) from configs/d*.yaml.
+
+repo_url: "https://github.com/nous-engine/retail_project.git"
+default_pinned_sha: "fe6e16a955bbcce4d26a1fe1179f95eef6217b95"
+dataset_slug: "akshatsaha/sku110k-yolo-team29"
+hf_repo_id: "nous-engine/retail-cv-bi-artifacts"
+teammates:
+  - "Akshat"
+  - "Jyotiman"
+  - "Meher Karthik"
+  - "Rajesh"
+
+# Expected split_manifest_sha256 values for CP2-2 SKU-110K full dataset (PR #26).
+# Validator checks against this catalog first, with fallback to data/manifests/splits.csv.
+expected_split_sha256:
+  val: "82d99144f8acc1f39154163874b103c8f44136a681b790262452447fa032c36a"
+  test: "91c8a70398720117edbee166c7be1aed067f3d03a676a85f743bc42d5ed54c3a"
+
+cp1_baseline:
+  exp_id: "D1 / CP1"
+  model: "YOLO11n subset"
+  host: "kaggle"
+  map50: 0.7317
+  map50_95: 0.4243
+  best_mae: 23.3
+  best_rmse: 33.321
+  hf_commit_sha: "1b1449d76141035377280448292818c0be15fc26"
+  run_url: "https://www.kaggle.com/code/akshatsaha/team29-cp1-visual-demo"
+  manifest_path: "evals/manifests/cp1_yolo11n_subset.json"
+
+experiments:
+  - exp_id: "d3_smoke"
+    experiment_code: "D3"
+    variant: "smoke"
+    tier: "mandatory"
+    is_smoke: true
+    expected_split: "val"
+    title: "YOLO26s dual-head check"
+    model: "YOLO26s"
+    config_path: "configs/d3_yolo26s.yaml"
+    imgsz: 640
+    tiling: false
+    recommended_host: "kaggle"
+    allowed_hosts:
+      - "kaggle"
+    discouraged_hosts: []
+    expected_manifests: 2
+    expected_modes:
+      - "nms_auto"
+      - "end2end_no_nms"
+    depends_on: []
+    requires_hf_push: false
+    blocked_reason: null
+
+  - exp_id: "d2_640"
+    experiment_code: "D2"
+    variant: "640"
+    tier: "mandatory"
+    is_smoke: false
+    expected_split: "val"
+    title: "YOLO11s 640px"
+    model: "YOLO11s"
+    config_path: "configs/d2_yolo11s.yaml"
+    imgsz: 640
+    tiling: false
+    recommended_host: "kaggle"
+    allowed_hosts:
+      - "kaggle"
+      - "colab"
+      - "lightning"
+    discouraged_hosts: []
+    expected_manifests: 1
+    expected_modes:
+      - "nms_auto"
+    depends_on:
+      - "d3_smoke"
+    requires_hf_push: true
+    blocked_reason: null
+
+  - exp_id: "d3_640"
+    experiment_code: "D3"
+    variant: "640"
+    tier: "mandatory"
+    is_smoke: false
+    expected_split: "val"
+    title: "YOLO26s 640px dual-head"
+    model: "YOLO26s"
+    config_path: "configs/d3_yolo26s.yaml"
+    imgsz: 640
+    tiling: false
+    recommended_host: "kaggle"
+    allowed_hosts:
+      - "kaggle"
+      - "colab"
+      - "lightning"
+    discouraged_hosts: []
+    expected_manifests: 2
+    expected_modes:
+      - "nms_auto"
+      - "end2end_no_nms"
+    depends_on:
+      - "d3_smoke"
+    requires_hf_push: true
+    blocked_reason: null
+
+  - exp_id: "d2_1280"
+    experiment_code: "D2"
+    variant: "1280"
+    tier: "mandatory"
+    is_smoke: false
+    expected_split: "val"
+    title: "YOLO11s 1280px"
+    model: "YOLO11s"
+    config_path: "configs/d2_yolo11s.yaml"
+    imgsz: 1280
+    tiling: false
+    recommended_host: "lightning"
+    allowed_hosts:
+      - "kaggle"
+      - "lightning"
+      - "colab"
+    discouraged_hosts:
+      - "colab"
+    expected_manifests: 1
+    expected_modes:
+      - "nms_auto"
+    depends_on:
+      - "d3_smoke"
+    requires_hf_push: true
+    blocked_reason: null
+
+  - exp_id: "d3_1280"
+    experiment_code: "D3"
+    variant: "1280"
+    tier: "mandatory"
+    is_smoke: false
+    expected_split: "val"
+    title: "YOLO26s 1280px dual-head"
+    model: "YOLO26s"
+    config_path: "configs/d3_yolo26s.yaml"
+    imgsz: 1280
+    tiling: false
+    recommended_host: "lightning"
+    allowed_hosts:
+      - "kaggle"
+      - "lightning"
+      - "colab"
+    discouraged_hosts:
+      - "colab"
+    expected_manifests: 2
+    expected_modes:
+      - "nms_auto"
+      - "end2end_no_nms"
+    depends_on:
+      - "d3_smoke"
+    requires_hf_push: true
+    blocked_reason: null
+
+  - exp_id: "d2_tiled"
+    experiment_code: "D2"
+    variant: "tiled"
+    tier: "mandatory"
+    is_smoke: false
+    expected_split: "val"
+    title: "YOLO11s 640x640 static tiling"
+    model: "YOLO11s"
+    config_path: "configs/d2_yolo11s.yaml"
+    imgsz: 640
+    tiling: true
+    recommended_host: "colab"
+    allowed_hosts:
+      - "kaggle"
+      - "colab"
+      - "lightning"
+    discouraged_hosts: []
+    expected_manifests: 1
+    expected_modes:
+      - "nms_auto"
+    depends_on:
+      - "d3_smoke"
+    requires_hf_push: true
+    blocked_reason: null
+
+  - exp_id: "d3_tiled"
+    experiment_code: "D3"
+    variant: "tiled"
+    tier: "mandatory"
+    is_smoke: false
+    expected_split: "val"
+    title: "YOLO26s 640x640 static tiling"
+    model: "YOLO26s"
+    config_path: "configs/d3_yolo26s.yaml"
+    imgsz: 640
+    tiling: true
+    recommended_host: "colab"
+    allowed_hosts:
+      - "kaggle"
+      - "colab"
+      - "lightning"
+    discouraged_hosts: []
+    expected_manifests: 1
+    expected_modes:
+      - "nms_auto"
+    depends_on:
+      - "d3_smoke"
+    requires_hf_push: true
+    blocked_reason: null
+
+  - exp_id: "d4_640"
+    experiment_code: "D4"
+    variant: "640"
+    tier: "mandatory"
+    is_smoke: false
+    expected_split: "val"
+    title: "D-FINE-S Apache-2.0"
+    model: "D-FINE-S"
+    config_path: "configs/d4_dfine_s.yaml"
+    imgsz: 640
+    tiling: false
+    recommended_host: "lightning"
+    allowed_hosts:
+      - "kaggle"
+      - "lightning"
+    discouraged_hosts: []
+    expected_manifests: 1
+    expected_modes: []
+    depends_on:
+      - "d3_smoke"
+    requires_hf_push: true
+    blocked_reason: "Awaiting Wave 2 DFineBackend adapter on PR #26"
+
+  - exp_id: "d4_1280"
+    experiment_code: "D4"
+    variant: "1280"
+    tier: "optional"
+    is_smoke: false
+    expected_split: "val"
+    title: "D-FINE-S 1280px commercial ablation"
+    model: "D-FINE-S"
+    config_path: "configs/d4_dfine_s.yaml"
+    imgsz: 1280
+    tiling: false
+    recommended_host: "lightning"
+    allowed_hosts:
+      - "kaggle"
+      - "lightning"
+    discouraged_hosts: []
+    expected_manifests: 1
+    expected_modes: []
+    depends_on:
+      - "d3_smoke"
+    requires_hf_push: true
+    blocked_reason: "Awaiting Wave 2 DFineBackend adapter on PR #26"
+
+  - exp_id: "d2_test_eval"
+    experiment_code: "D2"
+    variant: "test"
+    tier: "optional"
+    is_smoke: false
+    expected_split: "test"
+    title: "Locked final test-split eval of winning YOLO11s"
+    model: "YOLO11s"
+    config_path: "configs/d2_yolo11s.yaml"
+    imgsz: 1280
+    tiling: false
+    recommended_host: "kaggle"
+    allowed_hosts:
+      - "kaggle"
+      - "colab"
+      - "lightning"
+    discouraged_hosts:
+      - "colab"
+    expected_manifests: 1
+    expected_modes:
+      - "nms_auto"
+    depends_on:
+      - "d2_1280"
+    requires_hf_push: true
+    blocked_reason: "Awaiting eval-only --weights support (unlocks after val winner selection)"
+
+  - exp_id: "d3_test_eval"
+    experiment_code: "D3"
+    variant: "test"
+    tier: "optional"
+    is_smoke: false
+    expected_split: "test"
+    title: "Locked final test-split eval of winning YOLO26s"
+    model: "YOLO26s"
+    config_path: "configs/d3_yolo26s.yaml"
+    imgsz: 1280
+    tiling: false
+    recommended_host: "kaggle"
+    allowed_hosts:
+      - "kaggle"
+      - "colab"
+      - "lightning"
+    discouraged_hosts:
+      - "colab"
+    expected_manifests: 2
+    expected_modes:
+      - "nms_auto"
+      - "end2end_no_nms"
+    depends_on:
+      - "d3_1280"
+    requires_hf_push: true
+    blocked_reason: "Awaiting eval-only --weights support (unlocks after val winner selection)"

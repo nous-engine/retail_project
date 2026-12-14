@@ -15,7 +15,13 @@ from tools.project_kb.engine import ProjectKBEngine
 from tools.project_kb.guardrails import (
     Citation,
     KBResponse,
+    consumes_session_quota,
+    execute_cached_query,
+    extract_followups_from_answer,
+    is_transient_error,
+    parse_kb_response_json,
     should_abstain_empty,
+    should_cache_response,
     validate_query,
     verify_and_sanitize,
 )
@@ -26,6 +32,14 @@ from tools.project_kb.indexer import (
     load_corpus_chunks,
     sanitize_fts5_query,
 )
+from tools.project_kb.suggestions import (
+    DEFAULT_CATALOG_PATH,
+    PromptsCatalog,
+    extract_adr_id,
+    filter_retrievable_followups,
+    load_prompts_catalog,
+    normalize_cache_key,
+)
 
 __all__ = [
     "BaseRetriever",
@@ -33,6 +47,7 @@ __all__ = [
     "Chunk",
     "Citation",
     "DAILY_REQUEST_CAP",
+    "DEFAULT_CATALOG_PATH",
     "DEFAULT_MODEL",
     "FTS5Retriever",
     "GITHUB_BASE_URL",
@@ -42,10 +57,21 @@ __all__ = [
     "POV_OPTIONS",
     "POV_PROMPTS",
     "ProjectKBEngine",
+    "PromptsCatalog",
     "SESSION_RATE_LIMIT",
+    "consumes_session_quota",
+    "execute_cached_query",
+    "extract_adr_id",
+    "extract_followups_from_answer",
+    "filter_retrievable_followups",
+    "is_transient_error",
     "load_corpus_chunks",
+    "load_prompts_catalog",
+    "normalize_cache_key",
+    "parse_kb_response_json",
     "sanitize_fts5_query",
     "should_abstain_empty",
+    "should_cache_response",
     "validate_query",
     "verify_and_sanitize",
 ]
