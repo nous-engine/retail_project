@@ -646,6 +646,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--qa-dir", type=Path, default=Path("results/qualitative/r1_qa"))
     parser.add_argument("--min-area-px", type=float, default=16.0)
     parser.add_argument("--no-eval-crops", action="store_true")
+    parser.add_argument(
+        "--no-pad-crops",
+        action="store_true",
+        help="Preserve original crop geometry for recognition crop-quality screening.",
+    )
     parser.add_argument("--seed", type=int, default=42)
     return parser
 
@@ -662,6 +667,7 @@ def main(argv: list[str] | None = None) -> int:
         qa_dir=args.qa_dir,
         min_area_px=args.min_area_px,
         extract_eval_crops=not args.no_eval_crops,
+        pad_crops_square=not args.no_pad_crops,
         seed=args.seed,
     )
     logger.info(
